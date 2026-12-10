@@ -1,6 +1,6 @@
-# dsh-orchestrator
+# dsh-tribrain
 
-> 面向 DeepSeek Harness (DSH) 的第三方开源多脑编排插件：**只读规划（Plan） → 执行实施（Execute） → 可选独立对抗审查（Review）**，支持每角色自动降级备用链、可调护栏预设、交付前验证门禁、自动 Git 安全快照与输入框实时模型状态指示器。
+> 面向 DeepSeek Harness (DSH) 的第三方开源三脑编排插件：**只读规划（Plan） → 执行实施（Execute） → 可选独立对抗审查（Review）**，支持每角色自动降级备用链、可调护栏预设、交付前验证门禁、自动 Git 安全快照与输入框实时模型状态指示器。
 
 Multi-brain orchestration plugin for DeepSeek Harness: **Read-only Plan → Execute → optional Adversarial Review**, with per-role automatic fallback chains, guardrail presets, delivery verification gate, auto Git checkpoints, and a live composer status pill.
 
@@ -8,13 +8,21 @@ Multi-brain orchestration plugin for DeepSeek Harness: **Read-only Plan → Exec
 
 ## 安装 / Install
 
-在 DeepSeek Harness 中打开 **插件 → + 添加插件**，直接粘贴本仓库的 GitHub 地址即可安装：
+### 方式 1：npm 包名直装（推荐，支持中国大陆镜像源免代理秒装）
+
+在 DeepSeek Harness 打开 **插件 → + 添加插件**，输入包名点 **安装** 并重启 DSH：
+
+```text
+dsh-tribrain
+```
+
+### 方式 2：GitHub 仓库直装
 
 ```text
 https://github.com/165890/dsh-orchestrator
 ```
 
-安装完成后重启 DSH，进入 **设置 → Orchestrator** 配置规划模型、执行模型与可选独立审查模型，然后在会话输入框选择 **Orchestrator** 即可使用。
+安装完成后进入 **设置 → Orchestrator** 配置规划模型、执行模型与可选独立审查模型，然后在会话输入框选择 **Orchestrator** 即可使用。
 
 ---
 

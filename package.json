@@ -1,11 +1,11 @@
 {
-  "name": "dsh-orchestrator",
+  "name": "dsh-tribrain",
   "version": "2.0.0",
   "license": "MIT",
   "author": "Mach.G",
   "repository": {
     "type": "git",
-    "url": "https://github.com/165890/dsh-orchestrator.git"
+    "url": "git+https://github.com/165890/dsh-orchestrator.git"
   },
   "homepage": "https://github.com/165890/dsh-orchestrator#readme",
   "bugs": {
