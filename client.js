@@ -1,0 +1,2238 @@
+/**
+ * dsh-orchestrator — Client half.
+ *
+ * A Settings page with the two roles this plugin is about: a planner model and
+ * an executor model, both chosen from the live provider catalog. Everything
+ * the page writes goes through the Host half's authenticated
+ * `/api/dsh-orchestrator/state` route, which owns durability and the two
+ * effects described in `index.js`.
+ *
+ * The page registers into `settings.section` as its own nav entry. Controls are
+ * written here rather than imported from Harness Client packages, colors are
+ * limited to `--dsw-alias-*` theme tokens, and the type stack is inherited, so
+ * the page follows the app's theme, font, and light/dark appearance.
+ */
+
+window.__ModuleLoader__.load({
+  id: 'dsh-orchestrator',
+  factory(require) {
+    const React = require('react')
+    const h = React.createElement
+    const { useCallback, useEffect, useRef, useState, useSyncExternalStore } = React
+
+    const STATE_ROUTE = '/api/dsh-orchestrator/state'
+    const SAVE_DEBOUNCE_MS = 420
+    /** The virtual provider this plugin registers; it is never a role itself. */
+    const VIRTUAL_PROVIDER = 'orchestrator'
+
+    /** Plugin context, captured by `apply` so helpers can reach Client services. */
+    let pluginContext
+
+    // ------------------------------------------------------------------ copy
+
+    function detectLanguage() {
+      const values = []
+      try {
+        const lang = document.documentElement.getAttribute('lang')
+        if (typeof lang === 'string' && lang !== '') values.push(lang)
+      } catch {
+        // documentless environment
+      }
+      try {
+        if (typeof navigator !== 'undefined' && typeof navigator.language === 'string') values.push(navigator.language)
+      } catch {
+        // navigator unavailable
+      }
+      return values.join(',').toLowerCase().includes('zh') ? 'zh' : 'en'
+    }
+
+    const COPY = {
+      zh: {
+        navLabel: 'Orchestrator',
+        title: 'Orchestrator 多脑编排',
+        lead: '规划模型负责想，执行模型负责做，可选独立审查模型负责对抗验收。支持自动降级备用链、可调护栏策略与交付验证门禁。',
+        masterTitle: '多脑协作',
+        masterOn: '已开启：输入框的模型选择里出现「Orchestrator」条目，选中它这个会话就走多脑接力。',
+        masterOff: '关闭时模型选择里不出现 Orchestrator 条目，也不改动任何模型路由。',
+        masterBlocked: '两个角色各选一个模型后才能开启。',
+        pickerHint: '生效位置：会话输入框的模型选择（不是这里）。选中「Orchestrator」后，同一会话自动在规划模型（只读规划、复核、答复）、执行模型（改文件、跑构建与测试）与可选审查模型（只读对抗验收）之间接力。',
+        pickerUnavailable: '模型选择条目未注册：插件没接上模型服务，重启 DSH 后再看。',
+        plannerTitle: '规划模型',
+        plannerSub: 'Orchestrator model · 规划、拆解、审阅、最终答复',
+        executorTitle: '执行模型',
+        executorSub: 'Executor model · 搜索、读改文件、跑构建与测试',
+        provider: '提供商',
+        model: '模型',
+        effort: '思考强度',
+        effortDefault: '跟随模型默认',
+        unset: '未选择',
+        chooseProvider: '选择提供商',
+        chooseModel: '选择模型',
+        syncTitle: '同步 Orchestrator 为新会话默认模型',
+        syncHint: '保存时把「Orchestrator」本身写入 DSH 默认模型：新会话一打开就进入双脑编排，无需再手动点选。',
+        applyNow: '立即应用',
+        driftHint: (name) => `当前默认模型是 ${name}，与 Orchestrator 不一致。`,
+        defaultUnknown: '暂时读不到当前默认模型，可以点「立即应用」写入。',
+        alignedHint: '新会话默认模型已是 Orchestrator，开新会话即直接多脑协作。',
+        executorHint: '生效方式：规划交接进入执行阶段后自动切换为本页设置的执行模型（子代理走 Orchestrator 路由时同样生效），改动立即生效，无需重新点选。',
+        plannerPill: '主会话使用',
+        executorPill: '执行阶段使用',
+        catalogLoading: '正在读取模型目录…',
+        catalogFailed: '模型目录读取失败',
+        catalogPartial: (ids) => `这些提供商的模型目录暂不可用：${ids}`,
+        retry: '重试',
+        saving: '保存中…',
+        saved: '已保存',
+        savedAt: (time) => `已保存 · ${time}`,
+        appliedDefault: 'Orchestrator 已写入新会话默认模型',
+        appliedFailed: (detail) => `默认模型未更新：${detail}`,
+        saveFailed: (detail) => `保存失败：${detail}`,
+        invalidRoute: {
+          plannerMissing: '尚未选择规划模型',
+          executorMissing: '尚未选择执行模型',
+          providerUnavailable: (id) => `提供商 ${id} 当前不可用`,
+          modelUnavailable: (id) => `模型 ${id} 当前不可用`,
+          virtualRole: 'Orchestrator 本身不能当作规划或执行模型',
+          rejected: '保存被拒绝',
+        },
+        loading: '正在读取配置…',
+        loadFailed: (detail) => `配置读取失败：${detail}`,
+        storageIssue: {
+          'storage-unavailable': '没有可用的存储后端，本次配置仅保留在内存里。',
+          'storage-read-failed': (detail) => `读取已保存的配置失败：${detail}`,
+          'storage-write-failed': (detail) => `配置未能写入存储，重启后会丢失${detail === '' ? '。' : `：${detail}`}`,
+        },
+        unknownOp: '这个版本不认识该操作',
+        hostDisabled: 'Orchestrator 后端插件当前未启用或正在重载，请在「插件」页启用后重试',
+        menuDialog: (role) => `${role}：模型与思考强度`,
+        menuRowAria: (role, value) => `选择${role}，当前 ${value}`,
+        menuClose: '关闭',
+        menuSearchPlaceholder: '搜索模型…',
+        menuNoMatch: '没有匹配的模型。',
+        menuNoModels: '暂无可用模型',
+        menuNoEfforts: '当前模型未提供思考强度。',
+        menuLoading: '正在读取配置…',
+        effortDefaultShort: '默认',
+        menuSearchClear: '清除搜索',
+        phasePlan: '规划',
+        phaseExec: '执行',
+        phaseReview: '复核',
+        phaseAdvReview: '审查',
+        finalReviewTitle: '执行完成后由规划模型最终把关',
+        finalReviewHint: '默认关闭（执行模型验证通过后直接答复，更快且省 token）。开启后，执行模型完成修改和验证后会先交回规划模型或独立审查模型复核再答复。',
+        reviewerTitle: '独立审查模型（可选）',
+        reviewerSub: 'Adversarial Reviewer · 独立只读找茬、核验测试与 diff，可留空回退给规划模型',
+        reviewerPill: '对抗审查',
+        reviewerClear: '不启用独立审查',
+        fallbackTitle: '自动降级备用链（Fallback）',
+        fallbackHint: '当主模型报错、限流或不可用（且尚未输出内容）时，按顺序自动切换到备用模型。',
+        fallbackAdd: '+ 添加备用模型',
+        fallbackRemove: '移除备用模型',
+        fallbackEmpty: '未配置备用模型（建议至少加 1 个防限流）',
+        guardrailsTitle: '护栏策略与交付验证门禁',
+        guardrailsSub: '控制步数上限、连错回退阈值、独立审查轮次，以及结束回合前的强制测试验证。',
+        presetAgile: '日常敏捷',
+        presetBalanced: '均衡默认',
+        presetStrict: '严格验收',
+        presetAutonomous: '长程无人值守',
+        presetCustom: '自定义',
+        limitExecSteps: '最大执行步数',
+        limitErrorSteps: '连错退回阈值',
+        limitPlanNudge: '规划收敛提醒步数',
+        limitReviewRounds: '最大对抗审查轮次',
+        gateTitle: '交付验证门禁（Verification Gate）',
+        gateHint: '开启后，执行模型只要改动了工作区文件，结束回合前必须有真实验证通过，否则自动拦回继续修。',
+        gateShellVerifyTitle: '无自定义命令时，要求执行过构建/测试/检查命令',
+        gateShellVerifyHint: '未填写下方固定命令时，只要本轮改过文件但最后一次修改后未运行 test/build/lint/tsc 等验证命令，即自动提醒补跑。',
+        gateMaxRetries: '门禁最大拦回次数',
+        gateCommandsLabel: '自定义门禁命令（每行一条，留空则仅检查是否运行过测试）',
+        gateCommandsPlaceholder: '例如：\nnpm test\nnpx tsc --noEmit',
+        lastFallbackNote: (role, from, to, reason) => `最近自动降级（${role}）：${from} → ${to}（${reason}）`,
+        fallbackEffortAria: (name) => `选择备用模型 ${name} 的思考强度`,
+        fallbackMoveUp: '上移备用模型',
+        fallbackMoveDown: '下移备用模型',
+        finalReviewTitleReviewer: '执行完成后交由独立审查模型把关',
+        reviewerNeedFinalReview: '已选独立审查模型，但上方「最终把关」开关未开启，执行模型仍会直接收尾。',
+        enableFinalReviewNow: '立即开启最终把关',
+        presetStatusCustom: '当前为自定义护栏参数',
+        phaseFallback: '备用',
+        effectiveCtxNote: (winText, roleLabelText, modelName) => `当前三脑有效上下文窗口：${winText}（瓶颈：${roleLabelText} ${modelName}）`,
+        rolePlannerShort: '规划模型',
+        roleExecutorShort: '执行模型',
+        roleReviewerShort: '审查模型',
+        autoCheckpointTitle: '自动 Git 安全快照（Auto Checkpoint）',
+        autoCheckpointHint: '每次从规划交接至执行前，后台自动用 git stash create 生成无侵入快照（不改分支历史）；改乱时可调用工具一键还原。',
+        lastCheckpointNote: (hash, branch, time) => `最近快照：${hash}${branch ? `（分支 ${branch}` : '（'}${time ? ` · ${time}）` : '）'}`,
+        traceTitle: '本会话接力轨迹',
+        traceRunning: '进行中',
+        traceSteps: (n) => `${n}步`,
+        traceRound: (n) => `第${n}轮`,
+        traceActHandoff: '交接执行',
+        traceActSubmitReview: '提交审查',
+        traceActRevise: '打回返工',
+        traceActEscalate: '升级规划',
+        traceActReviewLimit: '达审查上限',
+        traceActHandback: '交回规划',
+        traceActScheduled: '步数达限复核',
+        traceActRepeatedErr: '连错退回',
+        traceActUserMsg: '用户插话',
+        traceActCompleted: '本轮完成',
+        liveWorkingAria: (phase, model) => `当前运行中：${phase} · ${model}`,
+      },
+      en: {
+        navLabel: 'Orchestrator',
+        title: 'Orchestrator',
+        lead: 'One brain plans, one model executes, and an optional independent reviewer verifies output—with fallback chains, guardrail presets, and a delivery verification gate.',
+        masterTitle: 'Multi-brain collaboration',
+        masterOn: 'On: the composer model picker gains an "Orchestrator" entry — selecting it puts that session on the relay.',
+        masterOff: 'Off: no Orchestrator entry in the picker, and no model route changes.',
+        masterBlocked: 'Choose a model for both roles to turn this on.',
+        pickerHint: 'Where it shows up: the composer model picker, not this page. With Orchestrator selected, one session automatically relays across planner (read-only planning, review, answer), executor (edits, builds, tests), and optional reviewer (read-only verification).',
+        pickerUnavailable: 'The picker entry is not registered: the plugin could not attach to the model service. Restart DSH.',
+        plannerTitle: 'Planner model',
+        plannerSub: 'Orchestrator model · plans, decomposes, reviews, answers',
+        executorTitle: 'Executor model',
+        executorSub: 'Executor model · searching, file edits, builds and tests',
+        provider: 'Provider',
+        model: 'Model',
+        effort: 'Reasoning effort',
+        effortDefault: 'Model default',
+        unset: 'Not set',
+        chooseProvider: 'Choose a provider',
+        chooseModel: 'Choose a model',
+        syncTitle: 'Sync Orchestrator as the new-session default',
+        syncHint: 'Writes the Orchestrator entry itself as the DSH default on save: a new session starts in the dual-brain loop with no extra picker click.',
+        applyNow: 'Apply now',
+        driftHint: (name) => `The current default model is ${name}, which differs from Orchestrator.`,
+        defaultUnknown: 'The current default model is unreadable right now — Apply now writes it.',
+        alignedHint: 'The new-session default is already Orchestrator: new sessions start multi-brain.',
+        executorHint: 'How it runs: handoffs into the execute phase automatically route to the executor configured here (and delegated subagents on Orchestrator follow it too). Changes apply immediately with no re-pick.',
+        plannerPill: 'Main session',
+        executorPill: 'During execution',
+        catalogLoading: 'Reading the model catalog…',
+        catalogFailed: 'Could not read the model catalog',
+        catalogPartial: (ids) => `Model catalogs unavailable for: ${ids}`,
+        retry: 'Retry',
+        saving: 'Saving…',
+        saved: 'Saved',
+        savedAt: (time) => `Saved · ${time}`,
+        appliedDefault: 'Orchestrator is now the new-session default model',
+        appliedFailed: (detail) => `The default model did not change: ${detail}`,
+        saveFailed: (detail) => `Save failed: ${detail}`,
+        invalidRoute: {
+          plannerMissing: 'no planner model chosen',
+          executorMissing: 'no executor model chosen',
+          providerUnavailable: (id) => `provider ${id} is unavailable`,
+          modelUnavailable: (id) => `model ${id} is unavailable`,
+          virtualRole: 'Orchestrator cannot be one of its own roles',
+          rejected: 'the save was rejected',
+        },
+        loading: 'Reading the preference…',
+        loadFailed: (detail) => `Could not read the preference: ${detail}`,
+        storageIssue: {
+          'storage-unavailable': 'No storage backend is available, so this preference only lives in memory.',
+          'storage-read-failed': (detail) => `Could not read the saved preference: ${detail}`,
+          'storage-write-failed': (detail) => `The preference was not persisted and will be lost on restart${detail === '' ? '.' : `: ${detail}`}`,
+        },
+        unknownOp: 'This build does not know that operation',
+        hostDisabled: 'The Orchestrator host plugin is currently disabled or reloading. Enable it in Plugins and retry.',
+        menuDialog: (role) => `${role}: model and reasoning effort`,
+        menuRowAria: (role, value) => `Select ${role}, current ${value}`,
+        menuClose: 'Close',
+        menuSearchPlaceholder: 'Search models…',
+        menuNoMatch: 'No matching models.',
+        menuNoModels: 'No models available.',
+        menuNoEfforts: 'This model provides no reasoning effort levels.',
+        menuLoading: 'Reading the preference…',
+        effortDefaultShort: 'Default',
+        menuSearchClear: 'Clear search',
+        phasePlan: 'Plan',
+        phaseExec: 'Exec',
+        phaseReview: 'Review',
+        phaseAdvReview: 'Audit',
+        finalReviewTitle: 'Require final review after execution',
+        finalReviewHint: 'Off by default (the executor answers directly once verified). Turn on to have the planner or independent reviewer inspect changes before the final reply.',
+        reviewerTitle: 'Independent reviewer (optional)',
+        reviewerSub: 'Adversarial Reviewer · read-only diff & test verification; leave empty to use planner',
+        reviewerPill: 'Adversarial review',
+        reviewerClear: 'Disable reviewer',
+        fallbackTitle: 'Automatic fallback chain',
+        fallbackHint: 'Automatically fails over in order when the primary model errors or hits rate limits before streaming content.',
+        fallbackAdd: '+ Add fallback model',
+        fallbackRemove: 'Remove fallback model',
+        fallbackEmpty: 'No fallback models configured',
+        guardrailsTitle: 'Guardrails & Delivery Verification Gate',
+        guardrailsSub: 'Configure step budgets, error rollback thresholds, review rounds, and pre-delivery verification.',
+        presetAgile: 'Agile',
+        presetBalanced: 'Balanced',
+        presetStrict: 'Strict',
+        presetAutonomous: 'Autonomous',
+        presetCustom: 'Custom',
+        limitExecSteps: 'Max execute steps',
+        limitErrorSteps: 'Error rollback steps',
+        limitPlanNudge: 'Plan nudge steps',
+        limitReviewRounds: 'Max review rounds',
+        gateTitle: 'Delivery Verification Gate',
+        gateHint: 'When enabled, sessions that mutated files cannot finish without passing verification.',
+        gateShellVerifyTitle: 'Require a test/build/check command after last edit',
+        gateShellVerifyHint: 'When no custom commands are listed below, requires a passing test/build/lint/tsc run after the final file edit.',
+        gateMaxRetries: 'Max gate retries',
+        gateCommandsLabel: 'Custom gate commands (one per line; leave empty to check test runs only)',
+        gateCommandsPlaceholder: 'Example:\nnpm test\nnpx tsc --noEmit',
+        lastFallbackNote: (role, from, to, reason) => `Last fallback (${role}): ${from} → ${to} (${reason})`,
+        fallbackEffortAria: (name) => `Reasoning effort for fallback ${name}`,
+        fallbackMoveUp: 'Move fallback up',
+        fallbackMoveDown: 'Move fallback down',
+        finalReviewTitleReviewer: 'Require independent reviewer check after execution',
+        reviewerNeedFinalReview: 'Reviewer is configured, but final review is off—the executor will still finish directly.',
+        enableFinalReviewNow: 'Enable final review',
+        presetStatusCustom: 'Custom guardrail parameters active',
+        phaseFallback: 'FB',
+        effectiveCtxNote: (winText, roleLabelText, modelName) => `Effective context window: ${winText} (bottleneck: ${roleLabelText} ${modelName})`,
+        rolePlannerShort: 'Planner',
+        roleExecutorShort: 'Executor',
+        roleReviewerShort: 'Reviewer',
+        autoCheckpointTitle: 'Auto Git Checkpoint',
+        autoCheckpointHint: 'Automatically creates a non-intrusive git stash snapshot before each Plan → Execute handoff so broken edits can be rolled back cleanly.',
+        lastCheckpointNote: (hash, branch, time) => `Last checkpoint: ${hash}${branch ? ` (branch ${branch}` : ' ('}${time ? ` · ${time})` : ')'}`,
+        traceTitle: 'Session relay trace',
+        traceRunning: 'Running',
+        traceSteps: (n) => `${n}s`,
+        traceRound: (n) => `R${n}`,
+        traceActHandoff: 'Handoff',
+        traceActSubmitReview: 'To review',
+        traceActRevise: 'Revise',
+        traceActEscalate: 'Escalate',
+        traceActReviewLimit: 'Review cap',
+        traceActHandback: 'Handback',
+        traceActScheduled: 'Step check',
+        traceActRepeatedErr: 'Error cap',
+        traceActUserMsg: 'User steer',
+        traceActCompleted: 'Done',
+        liveWorkingAria: (phase, model) => `Running: ${phase} · ${model}`,
+      },
+    }
+
+    let language = detectLanguage()
+    let text = COPY[language]
+    const localeListeners = new Set()
+
+    function subscribeLocale(listener) {
+      localeListeners.add(listener)
+      return () => localeListeners.delete(listener)
+    }
+
+    function adoptLanguage(next) {
+      if (next === language) return
+      language = next
+      text = COPY[language]
+      for (const listener of localeListeners) listener()
+    }
+
+    /**
+     * Re-read the page when the app language changes: the page keeps its own
+     * dictionary so it never depends on another plugin's locale namespace.
+     * @returns {object} the active dictionary.
+     */
+    function useLocale() {
+      const [, bump] = useState(0)
+      useEffect(() => subscribeLocale(() => { bump((value) => value + 1) }), [])
+      return text
+    }
+
+    // ------------------------------------------------------------- transport
+
+    /**
+     * POST one operation to the Host route. A structured Host rejection keeps
+     * its `code` and `problems` so the page can localize them.
+     * @param {object} payload - request body.
+     * @returns {Promise<object>} the `value` of a successful reply.
+     */
+    async function postState(payload) {
+      const response = await fetch(STATE_ROUTE, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(payload),
+      })
+      if (!response.ok) {
+        if (response.status === 404) {
+          const error = new Error('orchestrator/host-disabled')
+          error.details = { code: 'orchestrator/host-disabled' }
+          throw error
+        }
+        throw new Error(`HTTP ${response.status}`)
+      }
+      let body
+      try {
+        body = await response.json()
+      } catch {
+        throw new Error(text.unknownOp)
+      }
+      if (body?.ok !== true) {
+        const error = new Error(body?.error?.code ?? 'request-failed')
+        error.details = body?.error
+        throw error
+      }
+      return body.value
+    }
+
+    /**
+     * Turn a Host rejection into one localized sentence.
+     * @param {Error & {details?: object}} error - thrown failure.
+     * @returns {string} display text.
+     */
+    function describeError(error) {
+      const details = error?.details
+      if (details !== undefined && details !== null) {
+        if (Array.isArray(details.problems)) {
+          const parts = details.problems.map((problem) => {
+            const [code, value] = String(problem).split(':')
+            if (code === 'planner-missing') return text.invalidRoute.plannerMissing
+            if (code === 'executor-missing') return text.invalidRoute.executorMissing
+            if (code === 'provider-unavailable') return text.invalidRoute.providerUnavailable(value ?? '')
+            if (code === 'model-unavailable') return text.invalidRoute.modelUnavailable(value ?? '')
+            if (code === 'virtual-role') return text.invalidRoute.virtualRole
+            return code
+          })
+          return parts.join(language === 'zh' ? '；' : '; ')
+        }
+        if (details.code === 'orchestrator/unknown-op') return text.unknownOp
+        if (details.code === 'orchestrator/host-disabled') return text.hostDisabled
+      }
+      const message = typeof error?.message === 'string' ? error.message : ''
+      return message === '' ? text.unknownOp : message
+    }
+
+    /**
+     * Localize the Host's `applied` record.
+     * @param {object | undefined} applied - `{ at, ok, code, detail }`.
+     * @returns {string} display text, empty when nothing was applied.
+     */
+    function describeApplied(applied) {
+      if (applied?.code === 'planner-default-applied') return text.appliedDefault
+      if (applied?.code === 'planner-default-failed') return text.appliedFailed(String(applied.detail ?? ''))
+      return ''
+    }
+
+    /**
+     * Localize the Host's storage issue.
+     * @param {object | undefined} issue - `{ code, detail }`.
+     * @returns {string} display text, empty when storage is healthy.
+     */
+    function describeStorage(issue) {
+      if (issue?.code === undefined) return ''
+      const entry = text.storageIssue[issue.code]
+      if (entry === undefined) return ''
+      return typeof entry === 'function' ? entry(String(issue.detail ?? '')) : entry
+    }
+
+    // --------------------------------------------------------------- catalog
+
+    /** Catalog listeners, so a provider change refreshes every mounted page. */
+    const catalogListeners = new Set()
+    let catalogCache = { at: 0, value: undefined, pending: undefined }
+
+    function subscribeCatalog(listener) {
+      catalogListeners.add(listener)
+      return () => catalogListeners.delete(listener)
+    }
+
+    async function readCatalog(force) {
+      const now = Date.now()
+      if (!force && catalogCache.value !== undefined && now - catalogCache.at < 30_000) return catalogCache.value
+      if (catalogCache.pending !== undefined) return catalogCache.pending
+      catalogCache.pending = (async () => {
+        try {
+          const response = await pluginContext.remote.session.modelCatalog()
+          if (response?.ok !== true) throw new Error(text.catalogFailed)
+          catalogCache = { at: Date.now(), value: response.value, pending: undefined }
+          return response.value
+        } finally {
+          catalogCache.pending = undefined
+        }
+      })()
+      return catalogCache.pending
+    }
+
+    function invalidateCatalog() {
+      catalogCache = { at: 0, value: undefined, pending: undefined }
+      for (const listener of catalogListeners) listener()
+    }
+
+    // ------------------------------------------------------------- utilities
+
+    /**
+     * Display name for one route, falling back to the raw id.
+     * @param {object | null | undefined} route - `{ provider, model }`.
+     * @param {object | null} catalog - live catalog.
+     * @returns {string} readable name.
+     */
+    function routeLabel(route, catalog) {
+      if (route === null || route === undefined) return text.unset
+      const group = catalog?.groups?.find((entry) => entry.id === route.provider)
+      const model = group?.models?.find((entry) => entry.id === route.model)
+      return model?.name ?? route.name ?? route.model
+    }
+
+    /**
+     * Provider display name for one route.
+     * @param {object | null | undefined} route - `{ provider }`.
+     * @param {object | null} catalog - live catalog.
+     * @returns {string} readable provider name.
+     */
+    function providerLabel(route, catalog) {
+      if (route === null || route === undefined) return ''
+      const group = catalog?.groups?.find((entry) => entry.id === route.provider)
+      return group?.name ?? route.provider
+    }
+
+    function formatTime(at) {
+      try {
+        return new Intl.DateTimeFormat(language === 'zh' ? 'zh-CN' : 'en-US', {
+          hour: '2-digit',
+          minute: '2-digit',
+        }).format(new Date(at))
+      } catch {
+        return ''
+      }
+    }
+
+    // ---------------------------------------------------------------- pieces
+
+    /**
+     * Minimal switch matching the host's own control semantics: a real button
+     * with `role="switch"`, so Space/Enter and focus behave natively.
+     * @param {{checked: boolean, disabled?: boolean, label: string, describedBy?: string, onChange: (next: boolean) => void}} props
+     * @returns {object} switch element.
+     */
+    function Switch(props) {
+      const { checked, disabled, label, describedBy, onChange } = props
+      return h('button', {
+        type: 'button',
+        role: 'switch',
+        'aria-checked': checked ? 'true' : 'false',
+        'aria-label': label,
+        ...(describedBy === undefined ? {} : { 'aria-describedby': describedBy }),
+        className: 'orc-switch',
+        'data-on': checked ? 'true' : 'false',
+        disabled: disabled === true,
+        onClick: () => { if (disabled !== true) onChange(!checked) },
+      })
+    }
+
+    /**
+     * One labelled control cell. The control is cloned with a key because it is
+     * rendered inside an array beside the label.
+     * @param {{label: string, children: object}} props
+     * @returns {object} field element.
+     */
+    function Field(props) {
+      return h('label', { className: 'orc-field', key: props.fieldKey }, [
+        h('span', { className: 'orc-field-label', key: 'label' }, props.label),
+        React.cloneElement(props.children, { key: 'control' }),
+      ])
+    }
+
+    /**
+     * Native select with the chevron drawn by the wrapper. The empty option is
+     * disabled unless the caller allows clearing: a model role can never be
+     * cleared, so its control must not show a placeholder while the document
+     * still holds a route. The reasoning-effort control is the exception — it
+     * returns to "model default" by choosing the empty entry.
+     * @param {{value: string, options: Array<{value: string, label: string}>, placeholder?: string, disabled?: boolean, clearable?: boolean, onChange: (value: string) => void}} props
+     * @returns {object} select element.
+     */
+    function Picker(props) {
+      const { value, options, placeholder, disabled, clearable, onChange } = props
+      return h('span', { className: 'orc-picker' }, h('select', {
+        className: 'orc-select',
+        value,
+        disabled: disabled === true,
+        onChange: (event) => { onChange(event.target.value) },
+      }, [
+        placeholder === undefined
+          ? null
+          : h('option', { value: '', key: '__none', disabled: clearable !== true }, placeholder),
+        ...options.map((option) => h('option', { value: option.value, key: option.value }, option.label)),
+      ]))
+    }
+
+    /**
+     * One model role: picker row, role footnote, and the exact-route summary.
+     * @param {object} props - role descriptor and callbacks.
+     * @returns {object} role card.
+     */
+    const PRESET_DEFS = {
+      agile: { maxExecSteps: 15, maxConsecutiveErrorSteps: 3, planNudgeSteps: 6, maxReviewRounds: 1, requireFinalReview: false, verificationGateEnabled: false },
+      balanced: { maxExecSteps: 20, maxConsecutiveErrorSteps: 3, planNudgeSteps: 8, maxReviewRounds: 2, requireFinalReview: false, verificationGateEnabled: true },
+      strict: { maxExecSteps: 20, maxConsecutiveErrorSteps: 2, planNudgeSteps: 8, maxReviewRounds: 3, requireFinalReview: true, verificationGateEnabled: true },
+      autonomous: { maxExecSteps: 40, maxConsecutiveErrorSteps: 4, planNudgeSteps: 12, maxReviewRounds: 3, requireFinalReview: true, verificationGateEnabled: true },
+    }
+
+    function presetFinalReview(id, hasReviewer) {
+      if (id === 'balanced') return hasReviewer
+      return PRESET_DEFS[id]?.requireFinalReview === true
+    }
+
+    function detectMatchingPreset(doc) {
+      if (!doc) return 'custom'
+      const l = doc.limits ?? {}
+      const gateOn = doc.verificationGate?.enabled === true
+      const finalOn = doc.requireFinalReview === true
+      const hasReviewer = doc.reviewer !== null && doc.reviewer !== undefined
+      for (const [id, p] of Object.entries(PRESET_DEFS)) {
+        if (
+          l.maxExecSteps === p.maxExecSteps
+          && l.maxConsecutiveErrorSteps === p.maxConsecutiveErrorSteps
+          && l.planNudgeSteps === p.planNudgeSteps
+          && l.maxReviewRounds === p.maxReviewRounds
+          && finalOn === presetFinalReview(id, hasReviewer)
+          && gateOn === p.verificationGateEnabled
+        ) {
+          return id
+        }
+      }
+      return 'custom'
+    }
+
+    function FallbackList(props) {
+      const T = useLocale()
+      const { list, primary, catalog, onChange } = props
+      const groups = orderProviders((catalog?.groups ?? []).filter((entry) => entry.id !== VIRTUAL_PROVIDER))
+      const currentList = list ?? []
+      const isTaken = (providerId, modelId) => (
+        (primary?.provider === providerId && primary?.model === modelId)
+        || currentList.some((r) => r.provider === providerId && r.model === modelId)
+      )
+      const options = groups.flatMap((g) => g.models
+        .filter((m) => !isTaken(g.id, m.id))
+        .map((m) => ({
+          value: `${g.id}\0${m.id}`,
+          label: `${g.name} / ${m.name}`,
+          route: { provider: g.id, model: m.id, name: m.name },
+        })))
+      const addRoute = (encoded) => {
+        if (!encoded) return
+        const found = options.find((o) => o.value === encoded)
+        if (!found) return
+        const next = [...currentList]
+        if (isTaken(found.route.provider, found.route.model)) return
+        next.push(found.route)
+        onChange(next.slice(0, 5))
+      }
+      const removeAt = (idx) => {
+        const next = [...currentList]
+        next.splice(idx, 1)
+        onChange(next)
+      }
+      const moveItem = (idx, delta) => {
+        const target = idx + delta
+        if (target < 0 || target >= currentList.length) return
+        const next = [...currentList]
+        const [moved] = next.splice(idx, 1)
+        next.splice(target, 0, moved)
+        onChange(next)
+      }
+      const setEffortAt = (idx, effortId) => {
+        const next = currentList.map((item, i) => {
+          if (i !== idx) return item
+          const base = { provider: item.provider, model: item.model, ...(item.name === undefined ? {} : { name: item.name }) }
+          return effortId === '' ? base : { ...base, reasoningEffort: effortId }
+        })
+        onChange(next)
+      }
+      return h('div', { className: 'orc-fb-wrap' }, [
+        h('div', { className: 'orc-fb-head', key: 'head' }, [
+          h('span', { className: 'orc-sync-title', key: 'title' }, T.fallbackTitle),
+          h('span', { className: 'orc-hint', key: 'hint' }, T.fallbackHint),
+        ]),
+        h('div', { className: 'orc-fb-list', key: 'list' }, [
+          ...currentList.length === 0
+            ? [h('span', { className: 'orc-hint', key: 'empty' }, T.fallbackEmpty)]
+            : currentList.map((item, idx) => {
+              const g = catalog?.groups?.find((entry) => entry.id === item.provider)
+              const m = g?.models?.find((entry) => entry.id === item.model)
+              const efforts = m?.reasoning?.efforts ?? []
+              const pName = providerLabel(item, catalog)
+              const mName = routeLabel(item, catalog)
+              return h('div', { className: 'orc-fb-item', key: `${item.provider}/${item.model}` }, [
+                h('span', { className: 'orc-fb-name', key: 'label', title: `${pName} · ${mName}` }, `${idx + 1}. ${pName ? `${pName} · ` : ''}${mName}`),
+                efforts.length > 0
+                  ? h('span', { className: 'orc-picker orc-fb-effort', key: 'effort' }, h('select', {
+                    className: 'orc-select orc-fb-select',
+                    value: item.reasoningEffort ?? '',
+                    'aria-label': T.fallbackEffortAria(mName),
+                    onChange: (event) => setEffortAt(idx, event.target.value),
+                  }, [
+                    h('option', { value: '', key: '__default' }, T.effortDefaultShort),
+                    ...efforts.map((level) => h('option', { value: level.id, key: level.id }, level.name)),
+                  ]))
+                  : null,
+                currentList.length > 1
+                  ? h('span', { className: 'orc-fb-moves', key: 'moves' }, [
+                    h('button', {
+                      key: 'up',
+                      type: 'button',
+                      className: 'orc-fb-move',
+                      disabled: idx === 0,
+                      'aria-label': T.fallbackMoveUp,
+                      onClick: () => moveItem(idx, -1),
+                    }, '↑'),
+                    h('button', {
+                      key: 'down',
+                      type: 'button',
+                      className: 'orc-fb-move',
+                      disabled: idx === currentList.length - 1,
+                      'aria-label': T.fallbackMoveDown,
+                      onClick: () => moveItem(idx, 1),
+                    }, '↓'),
+                  ])
+                  : null,
+                h('button', {
+                  key: 'rm',
+                  type: 'button',
+                  className: 'orc-fb-rm',
+                  'aria-label': T.fallbackRemove,
+                  onClick: () => removeAt(idx),
+                }, '×'),
+              ])
+            }),
+          currentList.length < 5
+            ? h('span', { className: 'orc-picker orc-fb-add', key: 'add' }, h('select', {
+              className: 'orc-select',
+              value: '',
+              'aria-label': T.fallbackAdd,
+              onChange: (event) => {
+                addRoute(event.target.value)
+                event.target.value = ''
+              },
+            }, [
+              h('option', { value: '', key: '__add' }, T.fallbackAdd),
+              ...options.map((o) => h('option', { value: o.value, key: o.value }, o.label)),
+            ]))
+            : null,
+        ]),
+      ])
+    }
+
+    function RoleCard(props) {
+      const T = useLocale()
+      const { role, index, title, subtitle, accent, pill, route, catalog, active, optional, onChange, footer } = props
+      const groups = (catalog?.groups ?? []).filter((entry) => entry.id !== VIRTUAL_PROVIDER)
+      const group = route === null || route === undefined
+        ? undefined
+        : groups.find((entry) => entry.id === route.provider)
+      const model = group === undefined || route === null || route === undefined
+        ? undefined
+        : group.models.find((entry) => entry.id === route.model)
+      const efforts = model?.reasoning?.efforts ?? []
+
+      const pickProvider = (providerId) => {
+        const next = groups.find((entry) => entry.id === providerId)
+        if (next === undefined || next.models.length === 0) {
+          onChange(null)
+          return
+        }
+        const first = next.models[0]
+        onChange({ provider: next.id, model: first.id, name: first.name })
+      }
+
+      const pickModel = (modelId) => {
+        if (group === undefined || modelId === '') return
+        const found = group.models.find((entry) => entry.id === modelId)
+        if (found === undefined) return
+        onChange({ provider: group.id, model: found.id, name: found.name })
+      }
+
+      const pickEffort = (effortId) => {
+        if (route === null || route === undefined) return
+        const base = { provider: route.provider, model: route.model, ...(route.name === undefined ? {} : { name: route.name }) }
+        // Choosing the empty entry returns to the model's own default effort.
+        onChange(effortId === '' ? base : { ...base, reasoningEffort: effortId })
+      }
+
+      return h('section', {
+        className: 'orc-role',
+        'data-role': role,
+        'data-active': active ? 'true' : 'false',
+      }, [
+        h('header', { className: 'orc-role-head', key: 'head' }, [
+          h('span', {
+            className: 'orc-step',
+            key: 'step',
+            style: { color: accent, borderColor: accent },
+            'aria-hidden': 'true',
+          }, String(index)),
+          h('div', { className: 'orc-role-titles', key: 'titles' }, [
+            h('span', { className: 'orc-role-title', key: 'title' }, [
+              title,
+              active
+                ? h('span', { className: 'orc-pill', key: 'pill' }, pill)
+                : null,
+            ]),
+            h('span', { className: 'orc-role-sub', key: 'sub' }, subtitle),
+          ]),
+          h('span', { className: 'orc-route', key: 'route' }, [
+            h('span', { className: 'orc-route-name', key: 'name' }, routeLabel(route, catalog)),
+            h('span', { className: 'orc-route-provider', key: 'provider' }, providerLabel(route, catalog)),
+            optional && route !== null && route !== undefined
+              ? h('button', {
+                key: 'clear',
+                type: 'button',
+                className: 'orc-apply orc-role-clear',
+                onClick: () => { onChange(null) },
+              }, T.reviewerClear)
+              : null,
+          ]),
+        ]),
+        h('div', { className: 'orc-fields', key: 'fields' }, [
+          h(Field, { key: 'provider', fieldKey: 'provider', label: T.provider }, h(Picker, {
+            value: route?.provider ?? '',
+            options: groups.map((entry) => ({ value: entry.id, label: entry.name })),
+            placeholder: T.chooseProvider,
+            onChange: pickProvider,
+          })),
+          h(Field, { key: 'model', fieldKey: 'model', label: T.model }, h(Picker, {
+            value: route?.model ?? '',
+            options: (group?.models ?? []).map((entry) => ({ value: entry.id, label: entry.name })),
+            placeholder: T.chooseModel,
+            disabled: group === undefined,
+            onChange: pickModel,
+          })),
+          efforts.length === 0
+            ? null
+            : h(Field, { key: 'effort', fieldKey: 'effort', label: T.effort }, h(Picker, {
+              value: route?.reasoningEffort ?? '',
+              options: efforts.map((entry) => ({ value: entry.id, label: entry.name })),
+              placeholder: T.effortDefault,
+              clearable: true,
+              onChange: pickEffort,
+            })),
+        ]),
+        footer === undefined ? null : h('div', { className: 'orc-role-foot', key: 'foot' }, footer),
+      ])
+    }
+
+    // ------------------------------------------------- shared menu state
+
+    /** Plugin document shared by the menu rows and the picker overlay. */
+    let docCache = { at: 0, value: undefined, pending: undefined }
+    const docListeners = new Set()
+
+    function subscribeDoc(listener) {
+      docListeners.add(listener)
+      return () => docListeners.delete(listener)
+    }
+
+    function publishDoc(value) {
+      docCache = { at: Date.now(), value, pending: undefined }
+      for (const listener of docListeners) listener()
+    }
+
+    async function readDoc(force) {
+      const now = Date.now()
+      if (!force && docCache.value !== undefined && now - docCache.at < 5000) return docCache.value
+      if (docCache.pending !== undefined) return docCache.pending
+      docCache.pending = postState({ op: 'read' }).then((value) => {
+        publishDoc(value)
+        return value
+      }).finally(() => { docCache.pending = undefined })
+      return docCache.pending
+    }
+
+    function useDoc() {
+      const [, bump] = useState(0)
+      useEffect(() => subscribeDoc(() => { bump((value) => value + 1) }), [])
+      return docCache.value
+    }
+
+    /** One open role picker request; lives at module scope so the host menu can unmount. */
+    let pickerRequest = null
+    const pickerListeners = new Set()
+
+    function subscribePicker(listener) {
+      pickerListeners.add(listener)
+      return () => pickerListeners.delete(listener)
+    }
+
+    function openPicker(request) {
+      pickerRequest = request
+      for (const listener of pickerListeners) listener()
+    }
+
+    function closePicker() {
+      if (pickerRequest === null) return
+      pickerRequest = null
+      for (const listener of pickerListeners) listener()
+    }
+
+    function usePickerRequest() {
+      return useSyncExternalStore(subscribePicker, () => pickerRequest)
+    }
+
+    /** Portal to the document body when react-dom is resolvable; render in place otherwise. */
+    function portal(node) {
+      try {
+        const dom = require('react-dom')
+        if (typeof dom?.createPortal === 'function') return dom.createPortal(node, document.body)
+      } catch {
+        // Fall through to in-place rendering inside the overlay layer.
+      }
+      return node
+    }
+
+    /** The selection the host menu itself displays for this Session. */
+    function currentSelection(projection, catalog, doc) {
+      const next = projection?.next ?? null
+      const lastUsed = projection?.lastUsed ?? null
+      return next ?? catalog?.default ?? doc?.defaultValue ?? lastUsed ?? null
+    }
+
+    function orderProviders(groups) {
+      const rank = (id) => (id === 'deepseek-account' ? 0 : id === 'deepseek-official' ? 1 : 2)
+      return (groups ?? [])
+        .map((group, index) => ({ group, index }))
+        .sort((left, right) => (rank(left.group.id) - rank(right.group.id)) || (left.index - right.index))
+        .map((entry) => entry.group)
+    }
+
+    function ChevronRightIcon() {
+      return h('svg', { width: 12, height: 12, viewBox: '0 0 12 12', fill: 'none', 'aria-hidden': 'true' },
+        h('path', { d: 'M4.5 2.5L8 6l-3.5 3.5', stroke: 'currentColor', strokeWidth: 1.4, strokeLinecap: 'round', strokeLinejoin: 'round' }))
+    }
+
+    function CheckIcon() {
+      return h('svg', { width: 14, height: 14, viewBox: '0 0 14 14', fill: 'none', 'aria-hidden': 'true' },
+        h('path', { d: 'M3 7.2L5.8 10l5.2-6', stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round' }))
+    }
+
+    function ClearIcon() {
+      return h('svg', { width: 12, height: 12, viewBox: '0 0 12 12', fill: 'none', 'aria-hidden': 'true' },
+        h('path', { d: 'M3.2 3.2l5.6 5.6M8.8 3.2l-5.6 5.6', stroke: 'currentColor', strokeWidth: 1.4, strokeLinecap: 'round' }))
+    }
+
+    function effortLabelOf(route, model, short) {
+      const id = route?.reasoningEffort
+      if (id === undefined || id === '') return short ? text.effortDefaultShort : text.effortDefault
+      return model?.reasoning?.efforts?.find((entry) => entry.id === id)?.name ?? id
+    }
+
+    function roleValueLabel(route, catalog) {
+      const label = routeLabel(route, catalog)
+      const group = catalog?.groups?.find((entry) => entry.id === route?.provider)
+      const model = group?.models?.find((entry) => entry.id === route?.model)
+      return model?.reasoning === undefined ? label : `${label} · ${effortLabelOf(route, model, true)}`
+    }
+
+    function baseRoute(route) {
+      return {
+        provider: route.provider,
+        model: route.model,
+        ...(route.name === undefined ? {} : { name: route.name }),
+      }
+    }
+
+    function formatDurationShort(ms) {
+      if (typeof ms !== 'number' || !Number.isFinite(ms) || ms < 1000) return ''
+      const sec = Math.round(ms / 1000)
+      if (sec < 60) return `${sec}s`
+      const min = Math.floor(sec / 60)
+      const rem = sec % 60
+      return rem === 0 ? `${min}m` : `${min}m${rem}s`
+    }
+
+    function tracePhaseLabel(phase, T) {
+      if (phase === 'execute') return T.phaseExec
+      if (phase === 'review') return T.phaseAdvReview
+      return T.phasePlan
+    }
+
+    function traceActionLabel(action, T) {
+      switch (action) {
+        case 'handoff': return T.traceActHandoff
+        case 'submit-review': return T.traceActSubmitReview
+        case 'revise': return T.traceActRevise
+        case 'escalate': return T.traceActEscalate
+        case 'review-limit': return T.traceActReviewLimit
+        case 'executor-handback': return T.traceActHandback
+        case 'scheduled-review': return T.traceActScheduled
+        case 'repeated-errors': return T.traceActRepeatedErr
+        case 'user-message': return T.traceActUserMsg
+        case 'completed': return T.traceActCompleted
+        default: return action ?? ''
+      }
+    }
+
+    function shortModelName(label) {
+      if (typeof label !== 'string') return ''
+      return label.replace(/\s*·\s*x\d+(?:\.\d+)?$/i, '').trim()
+    }
+
+    function resolveFallbackName(fallbackTo, catalog) {
+      if (typeof fallbackTo !== 'string' || fallbackTo === '') return ''
+      const slash = fallbackTo.indexOf('/')
+      if (slash <= 0) return fallbackTo
+      const providerId = fallbackTo.slice(0, slash)
+      const modelId = fallbackTo.slice(slash + 1)
+      const found = catalog?.groups?.find((g) => g.id === providerId)?.models?.find((m) => m.id === modelId)
+      return found?.name ?? modelId
+    }
+
+    /** Anchor above the trigger/row just like the native ModelSelect menu. */
+    function placePanel(anchor) {
+      const vw = window.innerWidth || 1280
+      const vh = window.innerHeight || 800
+      const margin = 12
+      const maxW = Math.min(380, vw - margin * 2)
+      const minW = Math.min(260, vw - margin * 2)
+      const preferRight = anchor.right > 0 ? anchor.right : anchor.left + maxW
+      const right = Math.max(margin, Math.min(vw - preferRight, vw - minW - margin))
+      const anchorBottom = anchor.bottom > 0 ? anchor.bottom : anchor.top + 34
+      const bottom = Math.max(margin, Math.min(vh - anchorBottom, vh - margin - 220))
+      const availAbove = Math.max(200, vh - bottom - margin)
+      return {
+        position: 'fixed',
+        right: `${right}px`,
+        bottom: `${bottom}px`,
+        minWidth: `${minW}px`,
+        maxWidth: `${maxW}px`,
+        maxHeight: `${Math.min(480, availAbove)}px`,
+      }
+    }
+
+    /** The two rows appended to the host model menu while Orchestrator is the session's model. */
+    function OrchestratorRoleOptions(props) {
+      const T = useLocale()
+      const doc = useDoc()
+      const [catalog, setCatalog] = useState(null)
+      const projection = typeof props.useProjection === 'function' ? props.useProjection('modelSelection') : undefined
+      const wf = typeof props.useProjection === 'function' ? props.useProjection('orchestratorWorkflow') : undefined
+      const addressed = typeof props.useSession === 'function' ? props.useSession((state) => state.subagent !== null) : false
+      const listed = typeof props.useSessions === 'function'
+        ? props.useSessions((state) => state.byId[props.sessionId]?.origin === 'subagent')
+        : false
+
+      useEffect(() => {
+        let cancelled = false
+        void readDoc(false).catch(() => { /* the rows simply stay hidden */ })
+        void readCatalog(false).then((value) => { if (!cancelled) setCatalog(value) }).catch(() => {})
+        const off = subscribeCatalog(() => {
+          void readCatalog(true).then((value) => { if (!cancelled) setCatalog(value) }).catch(() => {})
+        })
+        return () => { cancelled = true; off() }
+      }, [])
+
+      if (addressed || listed) return null
+      const selection = currentSelection(projection, catalog, doc)
+      if (selection?.provider !== VIRTUAL_PROVIDER) return null
+      if (doc?.enabled !== true || doc.planner === null || doc.planner === undefined) return null
+      if (doc.executor === null || doc.executor === undefined) return null
+
+      const row = (role, title, route) => {
+        const value = roleValueLabel(route, catalog)
+        return h('button', {
+          key: role,
+          type: 'button',
+          role: 'menuitem',
+          className: 'orc-menu-cell',
+          disabled: props.locked === true,
+          'aria-label': T.menuRowAria(title, value),
+          title: value,
+          onClick: (event) => {
+            const rect = event.currentTarget.getBoundingClientRect()
+            if (typeof props.dismiss === 'function') props.dismiss()
+            openPicker({
+              role,
+              title,
+              anchor: { top: rect.top, left: rect.left, right: rect.right, bottom: rect.bottom },
+              returnFocus: document.activeElement,
+            })
+          },
+        }, [
+          h('span', { className: 'orc-menu-cell-label', key: 'label' }, title),
+          h('span', { className: 'orc-menu-cell-value', key: 'value' }, value),
+          h('span', { className: 'orc-menu-cell-chevron', key: 'chevron', 'aria-hidden': 'true' }, ChevronRightIcon()),
+        ])
+      }
+
+      const traceEntries = Array.isArray(wf?.trace) ? [...wf.trace] : []
+      if (wf?.phase === 'execute' || wf?.phase === 'review') {
+        const activeRoute = wf.phase === 'execute' ? doc.executor : (doc.reviewer ?? doc.planner)
+        traceEntries.push({
+          phase: wf.phase,
+          action: '__active__',
+          model: routeLabel(activeRoute, catalog),
+          steps: wf.phase === 'execute' ? (wf.execSteps ?? 0) : (wf.planSteps ?? 0),
+          ...(wf.phase === 'review' && wf.reviewRounds > 0 ? { round: wf.reviewRounds } : {}),
+          durationMs: 0,
+        })
+      }
+
+      return h(React.Fragment, null, [
+        row('planner', T.plannerTitle, doc.planner),
+        row('executor', T.executorTitle, doc.executor),
+        ...(doc.reviewer !== null && doc.reviewer !== undefined ? [row('reviewer', T.reviewerTitle, doc.reviewer)] : []),
+        traceEntries.length > 0
+          ? h('div', { className: 'orc-trace-box', key: 'trace' }, [
+            h('div', { className: 'orc-trace-head', key: 'head' }, T.traceTitle),
+            h('div', { className: 'orc-trace-list', key: 'list' }, traceEntries.slice(-6).map((item, idx) => {
+              const dur = formatDurationShort(item.durationMs)
+              const actText = item.action === '__active__' ? T.traceRunning : traceActionLabel(item.action, T)
+              const metaParts = [
+                item.round > 0 ? T.traceRound(item.round) : '',
+                item.steps > 0 ? T.traceSteps(item.steps) : '',
+                dur,
+                actText,
+              ].filter(Boolean)
+              return h('div', {
+                className: 'orc-trace-row',
+                key: `tr-${idx}`,
+                ...(item.detail ? { title: item.detail } : {}),
+              }, [
+                h('span', { className: 'orc-trace-badge', 'data-phase': item.phase, key: 'b' }, tracePhaseLabel(item.phase, T)),
+                h('span', { className: 'orc-trace-model', key: 'm' }, item.model || ''),
+                h('span', { className: 'orc-trace-meta', key: 'meta' }, metaParts.join(' · ')),
+              ])
+            })),
+          ])
+          : null,
+      ])
+    }
+
+    /** Root-scoped picker: native-style upward model list plus pinned effort chips. */
+    function RolePickerOverlay() {
+      const T = useLocale()
+      const request = usePickerRequest()
+      const doc = useDoc()
+      const [catalog, setCatalog] = useState(null)
+      const [query, setQuery] = useState('')
+      const [busy, setBusy] = useState(false)
+      const [error, setError] = useState('')
+      const [highlightedIndex, setHighlightedIndex] = useState(-1)
+      const panelRef = useRef(null)
+      const searchRef = useRef(null)
+      const modelEntriesRef = useRef([])
+
+      useEffect(() => {
+        if (request === null) return
+        let cancelled = false
+        setQuery('')
+        setError('')
+        setBusy(false)
+        setHighlightedIndex(-1)
+        void readDoc(true).catch(() => {})
+        void readCatalog(false).then((value) => { if (!cancelled) setCatalog(value) }).catch(() => {})
+        const off = subscribeCatalog(() => {
+          void readCatalog(true).then((value) => { if (!cancelled) setCatalog(value) }).catch(() => {})
+        })
+        return () => { cancelled = true; off() }
+      }, [request])
+
+      const close = useCallback(() => {
+        const target = pickerRequest?.returnFocus
+        closePicker()
+        if (target !== null && typeof target?.focus === 'function') {
+          try { target.focus() } catch { /* the trigger may be gone */ }
+        }
+      }, [])
+
+      useEffect(() => {
+        if (request === null) return
+        const onKeyDown = (event) => {
+          if (event.key === 'Escape') {
+            event.preventDefault()
+            event.stopPropagation()
+            close()
+            return
+          }
+          const entries = modelEntriesRef.current
+          if (entries.length === 0) return
+          if (event.key === 'ArrowDown') {
+            event.preventDefault()
+            setHighlightedIndex((index) => (index + 1) % entries.length)
+          } else if (event.key === 'ArrowUp') {
+            event.preventDefault()
+            setHighlightedIndex((index) => (index <= 0 ? entries.length - 1 : index - 1))
+          } else if (event.key === 'Enter') {
+            const target = entries[highlightedIndex]
+            if (target !== undefined) {
+              event.preventDefault()
+              target.pick()
+            }
+          }
+        }
+        const onMouseDown = (event) => {
+          if (panelRef.current?.contains(event.target) === true) return
+          close()
+        }
+        document.addEventListener('keydown', onKeyDown, true)
+        document.addEventListener('mousedown', onMouseDown, true)
+        return () => {
+          document.removeEventListener('keydown', onKeyDown, true)
+          document.removeEventListener('mousedown', onMouseDown, true)
+        }
+      }, [request, close, highlightedIndex])
+
+      useEffect(() => {
+        if (request === null) return
+        if (searchRef.current !== null) {
+          searchRef.current.focus()
+        } else {
+          const checked = panelRef.current?.querySelector?.('[aria-checked="true"]')
+          ;(checked ?? panelRef.current)?.focus?.()
+        }
+        panelRef.current?.querySelector?.('[data-selected="true"]')?.scrollIntoView?.({ block: 'nearest' })
+      }, [request])
+
+      if (request === null) {
+        modelEntriesRef.current = []
+        return null
+      }
+
+      const route = doc?.[request.role] ?? null
+      const groups = orderProviders((catalog?.groups ?? []).filter((entry) => entry.id !== VIRTUAL_PROVIDER))
+      const group = groups.find((entry) => entry.id === route?.provider)
+      const model = group?.models?.find((entry) => entry.id === route?.model)
+      const efforts = model?.reasoning?.efforts ?? []
+      const total = groups.reduce((sum, entry) => sum + entry.models.length, 0)
+      const showSearch = total > 4
+      const needle = showSearch ? query.trim().toLowerCase() : ''
+      const visible = groups
+        .map((entry) => {
+          if (needle === '' || entry.name.toLowerCase().includes(needle)) return entry
+          return {
+            ...entry,
+            models: entry.models.filter((entryModel) => entryModel.name.toLowerCase().includes(needle)
+              || entryModel.id.toLowerCase().includes(needle)),
+          }
+        })
+        .filter((entry) => entry.models.length > 0)
+
+      const save = async (patch, closeOnSuccess) => {
+        if (busy) return
+        setBusy(true)
+        setError('')
+        try {
+          const value = await postState({ op: 'save', patch })
+          publishDoc(value)
+          if (closeOnSuccess) close()
+        } catch (failure) {
+          setError(text.saveFailed(describeError(failure)))
+          try { publishDoc(await postState({ op: 'read' })) } catch { /* the error already explains it */ }
+        } finally {
+          setBusy(false)
+        }
+      }
+
+      const flatEntries = []
+      const modelRows = visible.flatMap((entry) => [
+        h('div', { className: 'orc-menu-group', key: `group:${entry.id}` }, entry.name),
+        ...entry.models.map((entryModel) => {
+          const idx = flatEntries.length
+          const selected = route?.provider === entry.id && route?.model === entryModel.id
+          const pick = () => {
+            if (selected) {
+              if (entryModel.reasoning === undefined) close()
+              return
+            }
+            const compatibleEffort = entryModel.reasoning?.efforts?.some((e) => e.id === route?.reasoningEffort)
+              ? route.reasoningEffort
+              : undefined
+            void save({
+              [request.role]: {
+                provider: entry.id,
+                model: entryModel.id,
+                name: entryModel.name,
+                ...(compatibleEffort === undefined ? {} : { reasoningEffort: compatibleEffort }),
+              },
+            }, entryModel.reasoning === undefined)
+          }
+          flatEntries.push({ pick })
+          return h('button', {
+            key: `${entry.id}/${entryModel.id}`,
+            type: 'button',
+            role: 'menuitemradio',
+            'aria-checked': selected ? 'true' : 'false',
+            'data-selected': selected ? 'true' : undefined,
+            'data-highlighted': idx === highlightedIndex ? '' : undefined,
+            className: `orc-menu-option${idx === highlightedIndex ? ' orc-menu-option-active' : ''}`,
+            disabled: busy,
+            title: entryModel.name,
+            onMouseMove: busy || idx === highlightedIndex ? undefined : () => { setHighlightedIndex(idx) },
+            onClick: pick,
+          }, [
+            h('span', { className: 'orc-menu-option-name', key: 'name' }, entryModel.name),
+            h('span', { className: 'orc-menu-check', key: 'check', 'aria-hidden': 'true' }, selected ? CheckIcon() : null),
+          ])
+        }),
+      ])
+      modelEntriesRef.current = flatEntries
+
+      const chip = (key, label, fullTitle, checked, onClick) => h('button', {
+        key,
+        type: 'button',
+        role: 'menuitemradio',
+        'aria-checked': checked ? 'true' : 'false',
+        className: 'orc-menu-chip',
+        disabled: busy,
+        title: fullTitle,
+        onClick,
+      }, label)
+
+      const effortChips = model?.reasoning === undefined
+        ? h('div', { className: 'orc-menu-effort-none', key: 'no-efforts' }, T.menuNoEfforts)
+        : h('div', { className: 'orc-menu-effort-chips', key: 'chips' }, [
+          chip('effort:default', T.effortDefaultShort, T.effortDefault, route?.reasoningEffort === undefined, () => {
+            if (route === null) return
+            if (route.reasoningEffort === undefined) {
+              close()
+              return
+            }
+            void save({ [request.role]: baseRoute(route) }, true)
+          }),
+          ...efforts.map((level) => chip(`effort:${level.id}`, level.name, level.name, route?.reasoningEffort === level.id, () => {
+            if (route === null) return
+            if (route.reasoningEffort === level.id) {
+              close()
+              return
+            }
+            void save({ [request.role]: { ...baseRoute(route), reasoningEffort: level.id } }, true)
+          })),
+        ])
+
+      return portal(h('div', {
+        ref: panelRef,
+        className: 'orc-menu-panel',
+        'data-menu-material': '',
+        role: 'dialog',
+        'aria-label': T.menuDialog(request.title),
+        style: placePanel(request.anchor),
+        tabIndex: -1,
+      }, [
+        error === '' ? null : h('div', { className: 'orc-menu-error', key: 'error', role: 'alert' }, error),
+        doc === undefined || catalog === null
+          ? h('div', { className: 'orc-menu-note', key: 'loading' }, T.menuLoading)
+          : h('div', { className: 'orc-menu-body', key: 'body' }, [
+            showSearch
+              ? h('div', { className: 'orc-menu-searchrow', key: 'search' }, [
+                h('input', {
+                  ref: searchRef,
+                  key: 'input',
+                  className: `orc-menu-search${query !== '' ? ' orc-menu-search-with-clear' : ''}`,
+                  type: 'text',
+                  role: 'searchbox',
+                  'aria-label': T.menuSearchPlaceholder,
+                  placeholder: T.menuSearchPlaceholder,
+                  value: query,
+                  onChange: (event) => {
+                    setQuery(event.target.value)
+                    setHighlightedIndex(-1)
+                  },
+                }),
+                query !== ''
+                  ? h('button', {
+                    key: 'clear',
+                    type: 'button',
+                    className: 'orc-menu-search-clear',
+                    'aria-label': T.menuSearchClear,
+                    onClick: () => {
+                      setQuery('')
+                      setHighlightedIndex(-1)
+                      searchRef.current?.focus?.()
+                    },
+                  }, ClearIcon())
+                  : h('span', { className: 'orc-menu-role-tag', key: 'role' }, request.title),
+              ])
+              : h('div', { className: 'orc-menu-role-bar', key: 'role-bar' }, request.title),
+            h('div', { className: 'orc-menu-list scrollable', key: 'models' }, modelRows.length === 0
+              ? h('div', { className: 'orc-menu-note', key: 'empty' }, needle === '' ? T.menuNoModels : T.menuNoMatch)
+              : modelRows),
+            h('div', { className: 'orc-menu-effort-bar', key: 'effort-bar' }, [
+              h('span', { className: 'orc-menu-effort-label', key: 'label' }, T.effort),
+              effortChips,
+            ]),
+          ]),
+      ]))
+    }
+
+    /** Lightweight ErrorBoundary so future host slot changes never crash DSH UI. */
+    function wrapBoundary(Component) {
+      if (typeof React.Component !== 'function') return Component
+      return class OrchestratorBoundary extends React.Component {
+        constructor(props) {
+          super(props)
+          this.state = { failed: false }
+        }
+        static getDerivedStateFromError() {
+          return { failed: true }
+        }
+        render() {
+          if (this.state.failed) return null
+          return h(Component, this.props)
+        }
+      }
+    }
+
+    /** Live animated status pill in `conversation.input.right` showing the active brain while running. */
+    function OrchestratorLiveIndicator(props) {
+      const T = useLocale()
+      const doc = useDoc()
+      const [catalog, setCatalog] = useState(null)
+      const projection = typeof props.useProjection === 'function' ? props.useProjection('modelSelection') : undefined
+      const wf = typeof props.useProjection === 'function' ? props.useProjection('orchestratorWorkflow') : undefined
+      const isRunning = typeof props.useSession === 'function'
+        ? props.useSession((s) => Boolean(s?.running || (Array.isArray(s?.pendingSubmissions) && s.pendingSubmissions.length > 0)))
+        : false
+      const addressed = typeof props.useSession === 'function' ? props.useSession((s) => s?.subagent !== null) : false
+      const listed = typeof props.useSessions === 'function'
+        ? props.useSessions((s) => s?.byId?.[props.sessionId]?.origin === 'subagent')
+        : false
+
+      useEffect(() => {
+        let cancelled = false
+        void readDoc(false).catch(() => {})
+        void readCatalog(false).then((value) => { if (!cancelled) setCatalog(value) }).catch(() => {})
+        const off = subscribeCatalog(() => {
+          void readCatalog(true).then((value) => { if (!cancelled) setCatalog(value) }).catch(() => {})
+        })
+        return () => { cancelled = true; off() }
+      }, [])
+
+      if (!isRunning || addressed || listed) return null
+      const selection = currentSelection(projection, catalog, doc)
+      if (selection?.provider !== VIRTUAL_PROVIDER) return null
+      if (doc?.enabled !== true || doc.planner === null || doc.planner === undefined) return null
+      if (doc.executor === null || doc.executor === undefined) return null
+
+      let tone = 'plan'
+      let phaseLabel = T.phasePlan
+      let activeRoute = doc.planner
+      if (wf?.phase === 'execute') {
+        tone = 'execute'
+        phaseLabel = wf.execSteps > 0 && wf.maxExecSteps > 0 ? `${T.phaseExec} ${wf.execSteps}/${wf.maxExecSteps}` : T.phaseExec
+        activeRoute = doc.executor
+      } else if (wf?.phase === 'review') {
+        tone = 'review'
+        phaseLabel = wf.reviewRounds > 0 && wf.maxReviewRounds > 0 ? `${T.phaseAdvReview} ${wf.reviewRounds}/${wf.maxReviewRounds}` : T.phaseAdvReview
+        activeRoute = doc.reviewer ?? doc.planner
+      } else if (wf?.phase === 'plan' && wf?.trigger !== null && wf?.trigger !== undefined) {
+        tone = 'review'
+        phaseLabel = T.phaseReview
+      }
+
+      const fullModelName = wf?.fallbackActive === true && wf?.fallbackTo
+        ? resolveFallbackName(wf.fallbackTo, catalog)
+        : routeLabel(activeRoute, catalog)
+      const displayModel = shortModelName(fullModelName)
+      const phaseDisplay = wf?.fallbackActive === true ? `${phaseLabel} · ${T.phaseFallback}` : phaseLabel
+
+      const tipParts = [`${phaseDisplay} · ${fullModelName}`]
+      if (Array.isArray(wf?.trace) && wf.trace.length > 0) {
+        const summary = wf.trace.slice(-4).map((item) => `${tracePhaseLabel(item.phase, T)}(${shortModelName(item.model || '')})`).join(' → ')
+        tipParts.push(`${T.traceTitle}: ${summary}`)
+      }
+
+      return h('span', {
+        className: 'orc-live-pill',
+        'data-phase': tone,
+        role: 'status',
+        'aria-live': 'polite',
+        'aria-label': T.liveWorkingAria(phaseDisplay, fullModelName),
+        title: tipParts.join(' | '),
+      }, [
+        h('span', { className: 'orc-live-spinner', 'aria-hidden': 'true', key: 'spin' }),
+        h('span', { className: 'orc-live-phase', key: 'phase' }, phaseDisplay),
+        h('span', { className: 'orc-live-sep', 'aria-hidden': 'true', key: 'sep' }, '·'),
+        h('span', { className: 'orc-live-model', key: 'model' }, displayModel),
+      ])
+    }
+
+    // ------------------------------------------------------------------ page
+
+    /**
+     * The Settings page: load the preference and the catalog, then edit both
+     * roles with debounced saves.
+     * @returns {object} page element.
+     */
+    function OrchestratorPage() {
+      const T = useLocale()
+      const [doc, setDoc] = useState(null)
+      const [catalog, setCatalog] = useState(null)
+      const [catalogError, setCatalogError] = useState(undefined)
+      const [loadError, setLoadError] = useState(undefined)
+      const [reloadKey, setReloadKey] = useState(0)
+      const [status, setStatus] = useState({ kind: 'idle', message: '' })
+      const [gateCommandsText, setGateCommandsText] = useState('')
+      const saveTimer = useRef(0)
+      const pendingPatch = useRef(null)
+      const saveSeq = useRef(0)
+      const mounted = useRef(true)
+      const gateCmdFocused = useRef(false)
+      const docRef = useRef(null)
+      docRef.current = doc
+
+      const syncGateText = useCallback((nextDoc) => {
+        if (gateCmdFocused.current) return
+        const joined = (nextDoc?.verificationGate?.commands ?? []).join('\n')
+        setGateCommandsText(joined)
+      }, [])
+
+      const refreshCatalog = useCallback(async (force) => {
+        try {
+          const value = await readCatalog(force)
+          if (!mounted.current) return
+          setCatalog(value)
+          setCatalogError(undefined)
+        } catch (error) {
+          if (!mounted.current) return
+          setCatalogError(describeError(error))
+        }
+      }, [])
+
+      useEffect(() => {
+        mounted.current = true
+        let cancelled = false
+        void (async () => {
+          // The Host opens its storage unit right after activation and its
+          // route mounts with it, so a page opened in that first moment can
+          // read an empty document or hit a not-yet-registered route. Retry
+          // briefly, then surface the failure with a Retry control.
+          for (let attempt = 0; attempt < 8; attempt += 1) {
+            try {
+              const value = await postState({ op: 'read' })
+              if (cancelled || !mounted.current) return
+              if (value?.loaded === true || attempt === 7) {
+                publishDoc(value)
+                setDoc(value)
+                syncGateText(value)
+                setLoadError(undefined)
+                return
+              }
+            } catch (error) {
+              if (cancelled || !mounted.current) return
+              if (attempt >= 3) {
+                setLoadError(describeError(error))
+                return
+              }
+            }
+            await new Promise((resolve) => { window.setTimeout(resolve, 250) })
+            if (cancelled || !mounted.current) return
+          }
+        })()
+        void refreshCatalog(false)
+        const off = subscribeCatalog(() => { void refreshCatalog(true) })
+        return () => {
+          cancelled = true
+          mounted.current = false
+          off()
+          if (saveTimer.current !== 0) window.clearTimeout(saveTimer.current)
+        }
+      }, [refreshCatalog, reloadKey])
+
+      const flush = useCallback(async () => {
+        saveTimer.current = 0
+        const patch = pendingPatch.current
+        pendingPatch.current = null
+        if (patch === null) return
+        const seq = saveSeq.current + 1
+        saveSeq.current = seq
+        setStatus({ kind: 'saving', message: text.saving })
+        try {
+          const value = await postState({ op: 'save', patch })
+          if (!mounted.current) return
+          // Only the newest request may publish its document, and only when no
+          // newer edit is already queued behind it.
+          publishDoc(value)
+          if (seq === saveSeq.current && pendingPatch.current === null) {
+            setDoc(value)
+            syncGateText(value)
+          }
+          const applied = describeApplied(value?.applied)
+          setStatus({
+            kind: value?.applied?.ok === false ? 'error' : 'saved',
+            message: applied === ''
+              ? text.savedAt(formatTime(value?.updatedAt ?? Date.now()))
+              : text.savedAt(formatTime(value?.updatedAt ?? Date.now())) + (language === 'zh' ? ' · ' : ' — ') + applied,
+          })
+        } catch (error) {
+          if (!mounted.current) return
+          const message = text.saveFailed(describeError(error))
+          setStatus({ kind: 'error', message })
+          // A rejected save means the page and the Host disagree: re-read the
+          // server document so the UI cannot keep rendering a patch that was
+          // never stored.
+          if (seq === saveSeq.current && pendingPatch.current === null) {
+            try {
+              const value = await postState({ op: 'read' })
+              publishDoc(value)
+              if (mounted.current && seq === saveSeq.current) setDoc(value)
+            } catch {
+              // The save error already explains the state.
+            }
+          }
+        }
+      }, [])
+
+      const commit = useCallback((patch) => {
+        setDoc((current) => {
+          if (current === null) return current
+          const next = { ...current, ...patch }
+          if (patch.limits) next.limits = { ...(current.limits ?? {}), ...patch.limits }
+          if (patch.verificationGate) next.verificationGate = { ...(current.verificationGate ?? {}), ...patch.verificationGate }
+          return next
+        })
+        pendingPatch.current = { ...(pendingPatch.current ?? {}), ...patch }
+        if (saveTimer.current !== 0) window.clearTimeout(saveTimer.current)
+        saveTimer.current = window.setTimeout(() => { void flush() }, SAVE_DEBOUNCE_MS)
+        setStatus({ kind: 'pending', message: text.saving })
+      }, [flush])
+
+      const applyPresetChoice = useCallback((presetId) => {
+        const p = PRESET_DEFS[presetId]
+        if (!p) return
+        const cur = docRef.current
+        const curGate = cur?.verificationGate ?? {}
+        const hasReviewer = cur?.reviewer !== null && cur?.reviewer !== undefined
+        commit({
+          preset: presetId,
+          requireFinalReview: presetFinalReview(presetId, hasReviewer),
+          limits: {
+            maxExecSteps: p.maxExecSteps,
+            maxConsecutiveErrorSteps: p.maxConsecutiveErrorSteps,
+            planNudgeSteps: p.planNudgeSteps,
+            maxReviewRounds: p.maxReviewRounds,
+          },
+          verificationGate: {
+            ...curGate,
+            enabled: p.verificationGateEnabled,
+          },
+        })
+      }, [commit])
+
+      const applyPlanner = useCallback(async () => {
+        // Land any queued edit first so the apply cannot be overwritten by the
+        // reply of a save that started earlier.
+        if (pendingPatch.current !== null) {
+          if (saveTimer.current !== 0) window.clearTimeout(saveTimer.current)
+          await flush()
+          if (!mounted.current) return
+        }
+        setStatus({ kind: 'saving', message: text.saving })
+        try {
+          const value = await postState({ op: 'applyPlanner' })
+          if (!mounted.current) return
+          publishDoc(value)
+          setDoc(value)
+          const applied = describeApplied(value?.applied)
+          setStatus({
+            kind: value?.applied?.ok === false ? 'error' : 'saved',
+            message: applied === '' ? text.saved : applied,
+          })
+        } catch (error) {
+          if (mounted.current) setStatus({ kind: 'error', message: text.saveFailed(describeError(error)) })
+        }
+      }, [flush])
+
+      const retryLoad = useCallback(() => {
+        setLoadError(undefined)
+        setDoc(null)
+        setReloadKey((value) => value + 1)
+      }, [])
+
+      if (loadError !== undefined) {
+        return h('section', { className: 'orc-page' }, [
+          h('h2', { className: 'orc-title', key: 'title' }, T.title),
+          h('div', { className: 'orc-error-block', key: 'error' }, [
+            h('p', { className: 'orc-notice', key: 'text' }, T.loadFailed(loadError)),
+            h('button', {
+              key: 'retry',
+              type: 'button',
+              className: 'orc-apply',
+              onClick: retryLoad,
+            }, T.retry),
+          ]),
+        ])
+      }
+      if (doc === null) {
+        return h('section', { className: 'orc-page' }, [
+          h('h2', { className: 'orc-title', key: 'title' }, T.title),
+          h('p', { className: 'orc-notice', key: 'loading', role: 'status' }, T.loading),
+        ])
+      }
+
+      const enabled = doc.enabled === true
+      const hasPlanner = doc.planner !== null && doc.planner !== undefined
+      const ready = hasPlanner && doc.executor !== null && doc.executor !== undefined
+      const defaultValue = doc.defaultValue ?? null
+      // The synced default is the virtual entry itself; the user's picker
+      // effort on it is their own choice and never counts as drift.
+      const drift = hasPlanner && !(defaultValue !== null
+        && defaultValue.provider === VIRTUAL_PROVIDER
+        && defaultValue.model === 'dual-brain')
+
+      const failures = catalog?.failures ?? []
+      const statusColor = status.kind === 'error'
+        ? 'var(--dsw-alias-state-error-primary)'
+        : status.kind === 'saved'
+          ? 'var(--dsw-alias-state-success-primary)'
+          : 'var(--dsw-alias-label-secondary)'
+      const storageMessage = describeStorage(doc.storageIssue)
+
+      // One line of standing truth about the pair; save feedback lives beside
+      // it so a successful write never hides a live drift warning.
+      const summary = catalogError !== undefined
+        ? T.catalogFailed
+        : catalog === null
+          ? T.catalogLoading
+          : !ready
+            ? T.masterBlocked
+            : !enabled
+              ? T.masterOff
+              : drift
+                ? defaultValue === null
+                  ? T.defaultUnknown
+                  : T.driftHint(routeLabel(defaultValue, catalog))
+                : T.alignedHint
+
+      const plannerFoot = [
+        h('div', { className: 'orc-sync', key: 'sync' }, [
+          h(Switch, {
+            key: 'switch',
+            checked: doc.syncPlannerDefault !== false,
+            label: T.syncTitle,
+            describedBy: 'orc-planner-sync-hint',
+            disabled: !enabled,
+            onChange: (next) => { commit({ syncPlannerDefault: next }) },
+          }),
+          h('div', { className: 'orc-sync-text', key: 'text' }, [
+            h('span', { className: 'orc-sync-title', key: 'title' }, T.syncTitle),
+            h('span', { className: 'orc-hint', key: 'hint', id: 'orc-planner-sync-hint' }, T.syncHint),
+          ]),
+        ]),
+        enabled && drift
+          ? h('button', {
+            key: 'apply',
+            type: 'button',
+            className: 'orc-apply',
+            onClick: () => { void applyPlanner() },
+            disabled: !ready,
+          }, T.applyNow)
+          : null,
+      ]
+
+      return h('section', { className: 'orc-page', 'aria-label': T.navLabel }, [
+        h('header', { className: 'orc-head', key: 'head' }, [
+          h('h2', { className: 'orc-title', key: 'title' }, T.title),
+          h('p', { className: 'orc-lead', key: 'lead' }, T.lead),
+        ]),
+
+        h('div', { className: 'orc-master', key: 'master', 'data-on': enabled ? 'true' : 'false' }, [
+          h('div', { className: 'orc-master-text', key: 'text' }, [
+            h('span', { className: 'orc-master-title', key: 'title' }, T.masterTitle),
+            h('span', { className: 'orc-hint', key: 'hint', id: 'orc-master-hint' }, ready
+              ? enabled
+                ? T.masterOn
+                : T.masterOff
+              : T.masterBlocked),
+          ]),
+          h(Switch, {
+            key: 'switch',
+            checked: enabled,
+            label: T.masterTitle,
+            describedBy: 'orc-master-hint',
+            disabled: !ready,
+            onChange: (next) => { commit({ enabled: next }) },
+          }),
+        ]),
+
+        h('p', { className: 'orc-note', key: 'note' }, T.pickerHint),
+
+        doc.effectiveContext?.contextWindow
+          ? (() => {
+            const cw = doc.effectiveContext.contextWindow
+            const winText = cw >= 1_000_000 ? `${(cw / 1_000_000).toFixed(1).replace(/\.0$/, '')}M` : `${Math.round(cw / 1000)}K`
+            const r = doc.effectiveContext.bottleneckRole
+            const rLabel = r === 'executor' ? T.roleExecutorShort : (r === 'reviewer' ? T.roleReviewerShort : T.rolePlannerShort)
+            const lowCtx = cw < 256_000
+            return h('p', {
+              className: 'orc-note',
+              key: 'eff-ctx',
+              style: lowCtx ? { color: 'var(--dsw-alias-state-warn-label, var(--dsw-alias-brand-primary))' } : undefined,
+            }, T.effectiveCtxNote(winText, rLabel, doc.effectiveContext.bottleneckModel ?? ''))
+          })()
+          : null,
+
+        h(RoleCard, {
+          key: 'planner',
+          role: 'planner',
+          index: 1,
+          title: T.plannerTitle,
+          subtitle: T.plannerSub,
+          accent: 'var(--dsw-alias-brand-primary)',
+          pill: T.plannerPill,
+          route: doc.planner,
+          catalog,
+          active: enabled,
+          onChange: (route) => { commit(route === null ? { planner: null, enabled: false } : { planner: route }) },
+          footer: h('div', { className: 'orc-role-foot-col', key: 'pcol' }, [
+            h('div', { className: 'orc-role-foot', key: 'pfoot' }, plannerFoot),
+            h(FallbackList, {
+              key: 'pfb',
+              list: doc.plannerFallbacks ?? [],
+              primary: doc.planner,
+              catalog,
+              onChange: (next) => { commit({ plannerFallbacks: next }) },
+            }),
+          ]),
+        }),
+
+        h(RoleCard, {
+          key: 'executor',
+          role: 'executor',
+          index: 2,
+          title: T.executorTitle,
+          subtitle: T.executorSub,
+          accent: 'var(--dsw-alias-state-success-primary)',
+          pill: T.executorPill,
+          route: doc.executor,
+          catalog,
+          active: enabled,
+          onChange: (route) => { commit(route === null ? { executor: null, enabled: false } : { executor: route }) },
+          footer: h('div', { className: 'orc-role-foot-col', key: 'col' }, [
+            h('div', { className: 'orc-sync', key: 'final-review' }, [
+              h(Switch, {
+                key: 'switch',
+                checked: doc.requireFinalReview === true,
+                label: doc.reviewer ? T.finalReviewTitleReviewer : T.finalReviewTitle,
+                describedBy: 'orc-final-review-hint',
+                disabled: !enabled,
+                onChange: (next) => { commit({ requireFinalReview: next }) },
+              }),
+              h('div', { className: 'orc-sync-text', key: 'text' }, [
+                h('span', { className: 'orc-sync-title', key: 'title' }, doc.reviewer ? T.finalReviewTitleReviewer : T.finalReviewTitle),
+                h('span', { className: 'orc-hint', key: 'hint', id: 'orc-final-review-hint' }, T.finalReviewHint),
+              ]),
+            ]),
+            h('span', { className: 'orc-hint', key: 'hint' }, T.executorHint),
+            h(FallbackList, {
+              key: 'efb',
+              list: doc.executorFallbacks ?? [],
+              primary: doc.executor,
+              catalog,
+              onChange: (next) => { commit({ executorFallbacks: next }) },
+            }),
+          ]),
+        }),
+
+        h(RoleCard, {
+          key: 'reviewer',
+          role: 'reviewer',
+          index: 3,
+          title: T.reviewerTitle,
+          subtitle: T.reviewerSub,
+          accent: 'var(--dsw-alias-state-warn-label, var(--dsw-alias-brand-primary))',
+          pill: T.reviewerPill,
+          route: doc.reviewer ?? null,
+          catalog,
+          active: enabled && doc.reviewer !== null && doc.reviewer !== undefined,
+          optional: true,
+          onChange: (route) => {
+            if (!doc.reviewer && route !== null) {
+              commit({ reviewer: route, requireFinalReview: true })
+            } else {
+              commit({ reviewer: route })
+            }
+          },
+          footer: doc.reviewer ? h('div', { className: 'orc-role-foot-col', key: 'rcol' }, [
+            doc.requireFinalReview !== true && detectMatchingPreset(doc) !== 'agile'
+              ? h('div', { className: 'orc-rev-notice', key: 'rev-notice' }, [
+                h('span', { className: 'orc-hint', key: 'txt' }, T.reviewerNeedFinalReview),
+                h('button', {
+                  key: 'btn',
+                  type: 'button',
+                  className: 'orc-apply',
+                  onClick: () => { commit({ requireFinalReview: true }) },
+                }, T.enableFinalReviewNow),
+              ])
+              : null,
+            h(FallbackList, {
+              key: 'rfb',
+              list: doc.reviewerFallbacks ?? [],
+              primary: doc.reviewer,
+              catalog,
+              onChange: (next) => { commit({ reviewerFallbacks: next }) },
+            }),
+          ]) : undefined,
+        }),
+
+        h('section', { className: 'orc-role', key: 'guardrails' }, [
+          h('header', { className: 'orc-role-head', key: 'head' }, [
+            h('span', {
+              className: 'orc-step',
+              key: 'step',
+              style: { color: 'var(--dsw-alias-brand-primary)', borderColor: 'var(--dsw-alias-brand-primary)' },
+              'aria-hidden': 'true',
+            }, '4'),
+            h('div', { className: 'orc-role-titles', key: 'titles' }, [
+              h('span', { className: 'orc-role-title', key: 'title' }, T.guardrailsTitle),
+              h('span', { className: 'orc-role-sub', key: 'sub' }, T.guardrailsSub),
+            ]),
+          ]),
+          (() => {
+            const activePreset = detectMatchingPreset(doc)
+            return h('div', { className: 'orc-preset-row', key: 'presets' }, [
+              ...[['agile', T.presetAgile], ['balanced', T.presetBalanced], ['strict', T.presetStrict], ['autonomous', T.presetAutonomous]]
+                .map(([id, label]) => h('button', {
+                  key: id,
+                  type: 'button',
+                  className: 'orc-preset-btn',
+                  'data-active': activePreset === id ? 'true' : 'false',
+                  onClick: () => { applyPresetChoice(id) },
+                }, label)),
+              activePreset === 'custom'
+                ? h('span', { className: 'orc-hint orc-preset-custom', key: 'custom' }, T.presetStatusCustom)
+                : null,
+            ])
+          })(),
+          h('div', { className: 'orc-fields', key: 'limits' }, [
+            h(Field, { key: 'maxExec', fieldKey: 'maxExec', label: T.limitExecSteps }, h('input', {
+              className: 'orc-input',
+              type: 'number',
+              min: 5,
+              max: 100,
+              value: doc.limits?.maxExecSteps ?? 20,
+              onChange: (e) => { commit({ preset: 'custom', limits: { ...(doc.limits ?? {}), maxExecSteps: Number(e.target.value) } }) },
+            })),
+            h(Field, { key: 'maxErr', fieldKey: 'maxErr', label: T.limitErrorSteps }, h('input', {
+              className: 'orc-input',
+              type: 'number',
+              min: 1,
+              max: 10,
+              value: doc.limits?.maxConsecutiveErrorSteps ?? 3,
+              onChange: (e) => { commit({ preset: 'custom', limits: { ...(doc.limits ?? {}), maxConsecutiveErrorSteps: Number(e.target.value) } }) },
+            })),
+            h(Field, { key: 'planNudge', fieldKey: 'planNudge', label: T.limitPlanNudge }, h('input', {
+              className: 'orc-input',
+              type: 'number',
+              min: 3,
+              max: 30,
+              value: doc.limits?.planNudgeSteps ?? 8,
+              onChange: (e) => { commit({ preset: 'custom', limits: { ...(doc.limits ?? {}), planNudgeSteps: Number(e.target.value) } }) },
+            })),
+            h(Field, { key: 'maxRev', fieldKey: 'maxRev', label: T.limitReviewRounds }, h('input', {
+              className: 'orc-input',
+              type: 'number',
+              min: 1,
+              max: 5,
+              value: doc.limits?.maxReviewRounds ?? 2,
+              onChange: (e) => { commit({ preset: 'custom', limits: { ...(doc.limits ?? {}), maxReviewRounds: Number(e.target.value) } }) },
+            })),
+          ]),
+          h('div', { className: 'orc-sync', key: 'gate-enable' }, [
+            h(Switch, {
+              key: 'switch',
+              checked: doc.verificationGate?.enabled === true,
+              label: T.gateTitle,
+              onChange: (next) => { commit({ preset: 'custom', verificationGate: { ...(doc.verificationGate ?? {}), enabled: next } }) },
+            }),
+            h('div', { className: 'orc-sync-text', key: 'text' }, [
+              h('span', { className: 'orc-sync-title', key: 'title' }, T.gateTitle),
+              h('span', { className: 'orc-hint', key: 'hint' }, T.gateHint),
+            ]),
+          ]),
+          doc.verificationGate?.enabled === true
+            ? h('div', { className: 'orc-role-foot-col', key: 'gate-details' }, [
+              h('div', { className: 'orc-sync', key: 'shell-verify' }, [
+                h(Switch, {
+                  key: 'switch',
+                  checked: doc.verificationGate?.requireShellVerification !== false,
+                  label: T.gateShellVerifyTitle,
+                  onChange: (next) => { commit({ verificationGate: { ...(doc.verificationGate ?? {}), requireShellVerification: next } }) },
+                }),
+                h('div', { className: 'orc-sync-text', key: 'text' }, [
+                  h('span', { className: 'orc-sync-title', key: 'title' }, T.gateShellVerifyTitle),
+                  h('span', { className: 'orc-hint', key: 'hint' }, T.gateShellVerifyHint),
+                ]),
+              ]),
+              h(Field, { key: 'retries', fieldKey: 'retries', label: T.gateMaxRetries }, h('input', {
+                className: 'orc-input',
+                type: 'number',
+                min: 1,
+                max: 5,
+                value: doc.verificationGate?.maxRetries ?? 2,
+                onChange: (e) => { commit({ verificationGate: { ...(doc.verificationGate ?? {}), maxRetries: Number(e.target.value) } }) },
+              })),
+              h('label', { className: 'orc-field', key: 'cmds' }, [
+                h('span', { className: 'orc-field-label', key: 'label' }, T.gateCommandsLabel),
+                h('textarea', {
+                  key: 'textarea',
+                  className: 'orc-textarea',
+                  rows: 3,
+                  placeholder: T.gateCommandsPlaceholder,
+                  value: gateCommandsText,
+                  onFocus: () => { gateCmdFocused.current = true },
+                  onBlur: () => { gateCmdFocused.current = false },
+                  onChange: (e) => {
+                    const raw = e.target.value
+                    setGateCommandsText(raw)
+                    const commands = raw.split('\n').map((s) => s.trim()).filter(Boolean)
+                    commit({ verificationGate: { ...(doc.verificationGate ?? {}), commands } })
+                  },
+                }),
+              ]),
+            ])
+            : null,
+          h('div', { className: 'orc-sync', key: 'auto-cp' }, [
+            h(Switch, {
+              key: 'switch',
+              checked: doc.autoCheckpoint !== false,
+              label: T.autoCheckpointTitle,
+              onChange: (next) => { commit({ autoCheckpoint: next }) },
+            }),
+            h('div', { className: 'orc-sync-text', key: 'text' }, [
+              h('span', { className: 'orc-sync-title', key: 'title' }, T.autoCheckpointTitle),
+              h('span', { className: 'orc-hint', key: 'hint' }, T.autoCheckpointHint),
+            ]),
+          ]),
+          doc.lastCheckpoint?.shortHash
+            ? h('span', { className: 'orc-hint', key: 'last-cp' }, T.lastCheckpointNote(doc.lastCheckpoint.shortHash, doc.lastCheckpoint.branch, formatTime(doc.lastCheckpoint.at)))
+            : null,
+        ]),
+
+        h('footer', { className: 'orc-foot', key: 'foot' }, [
+          h('span', { className: 'orc-status', key: 'status' }, summary),
+          h('div', { className: 'orc-foot-end', key: 'end' }, [
+            h('span', {
+              className: 'orc-feedback',
+              key: 'feedback',
+              style: { color: statusColor },
+              role: status.kind === 'error' ? 'alert' : 'status',
+            }, status.message),
+            catalogError !== undefined
+              ? h('button', {
+                key: 'retry',
+                type: 'button',
+                className: 'orc-apply',
+                onClick: () => { void refreshCatalog(true) },
+              }, T.retry)
+              : null,
+            storageMessage === ''
+              ? null
+              : h('span', { className: 'orc-warn', key: 'warn' }, storageMessage),
+            enabled && doc.virtual?.registered === false
+              ? h('span', { className: 'orc-warn', key: 'picker' }, T.pickerUnavailable)
+              : null,
+            failures.length > 0
+              ? h('span', { className: 'orc-warn', key: 'failures' }, T.catalogPartial(failures.map((entry) => entry.name ?? entry.id).join(', ')))
+              : null,
+            doc.lastFallback !== undefined
+              ? h('span', { className: 'orc-warn', key: 'fallback' }, T.lastFallbackNote(doc.lastFallback.role, doc.lastFallback.from, doc.lastFallback.to, doc.lastFallback.reason))
+              : null,
+          ]),
+        ]),
+      ])
+    }
+
+    // ---------------------------------------------------------------- styles
+
+    const STYLES = `
+.orc-page{display:flex;flex-direction:column;gap:12px;max-width:880px;min-width:0;padding:4px 0 28px;color:var(--dsw-alias-label-primary);box-sizing:border-box}
+.orc-head{display:flex;flex-direction:column;gap:6px;margin-bottom:2px}
+.orc-title{margin:0;font-size:16px;font-weight:500;line-height:24px;color:var(--dsw-alias-label-primary)}
+.orc-lead{margin:0;font-size:14px;line-height:22px;color:var(--dsw-alias-label-secondary);max-width:76ch}
+.orc-master{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:12px 16px;border:1px solid var(--dsw-alias-border-l2);border-radius:12px;background:var(--dsw-alias-bg-layer-1);transition:border-color .18s ease}
+.orc-master-text{display:flex;flex-direction:column;gap:3px;min-width:0}
+.orc-master-title{font-size:13px;font-weight:600;line-height:19px}
+.orc-hint{font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary)}
+.orc-note{margin:0 2px;font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary)}
+.orc-role{position:relative;display:flex;flex-direction:column;gap:12px;padding:14px 16px 13px;border:1px solid var(--dsw-alias-border-l2);border-radius:12px;background:var(--dsw-alias-bg-layer-1);transition:border-color .18s ease}
+.orc-role-head{display:flex;align-items:flex-start;gap:10px;min-width:0}
+.orc-step{flex:none;display:inline-flex;align-items:center;justify-content:center;width:20px;height:20px;margin-top:1px;border-radius:50%;font-size:11px;font-weight:600;line-height:1;border:1px solid currentColor;background:transparent}
+.orc-role-titles{display:flex;flex-direction:column;gap:2px;min-width:0;flex:1 1 auto}
+.orc-role-title{display:inline-flex;align-items:center;gap:8px;font-size:13px;font-weight:600;line-height:19px}
+.orc-role-sub{font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary)}
+.orc-pill{display:inline-flex;align-items:center;padding:1px 7px;border-radius:999px;font-size:10px;font-weight:500;line-height:15px;color:var(--dsw-alias-label-secondary);border:1px solid var(--dsw-alias-border-l2)}
+.orc-route{flex:none;display:flex;flex-direction:column;align-items:flex-end;gap:1px;text-align:right;max-width:44%;min-width:0}
+.orc-route-name{font-size:12px;font-weight:500;line-height:17px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:100%}
+.orc-route-provider{font-size:11px;line-height:16px;color:var(--dsw-alias-label-secondary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:100%}
+.orc-fields{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;align-items:end}
+.orc-field{display:flex;flex-direction:column;gap:5px;min-width:0}
+.orc-field-label{font-size:12px;line-height:18px;font-weight:500;color:var(--dsw-alias-label-secondary)}
+.orc-picker{position:relative;display:block;min-width:0}
+.orc-picker::after{content:'';position:absolute;right:11px;top:50%;width:6px;height:6px;margin-top:-4px;border-right:1.4px solid var(--dsw-alias-label-secondary);border-bottom:1.4px solid var(--dsw-alias-label-secondary);transform:rotate(45deg);pointer-events:none;opacity:.8}
+.orc-select{appearance:none;-webkit-appearance:none;width:100%;box-sizing:border-box;height:32px;padding:0 26px 0 10px;border:1px solid var(--dsw-alias-border-l2);border-radius:8px;background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-primary);font-family:inherit;font-size:12px;line-height:30px;cursor:pointer;text-overflow:ellipsis;transition:border-color .15s ease}
+.orc-select:hover:not(:disabled){border-color:var(--dsw-alias-label-secondary)}
+.orc-select:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:1px;border-color:var(--dsw-alias-brand-primary)}
+.orc-select:disabled{opacity:.55;cursor:not-allowed}
+.orc-role-foot{display:flex;align-items:center;justify-content:space-between;gap:14px;min-height:20px}
+.orc-sync{display:flex;align-items:flex-start;gap:9px;min-width:0}
+.orc-sync-text{display:flex;flex-direction:column;gap:1px;min-width:0}
+.orc-sync-title{font-size:12px;line-height:18px;font-weight:500}
+.orc-switch{position:relative;flex:none;width:34px;height:20px;border-radius:999px;border:1px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-layer-2);cursor:pointer;padding:0;margin-top:2px;transition:background .18s ease,border-color .18s ease}
+.orc-switch::after{content:'';position:absolute;top:2px;left:2px;width:14px;height:14px;border-radius:50%;background:var(--dsw-alias-label-secondary);transition:transform .18s ease,background .18s ease}
+.orc-switch[data-on="true"]{background:var(--dsw-alias-brand-primary);border-color:var(--dsw-alias-brand-primary)}
+.orc-switch[data-on="true"]::after{transform:translateX(14px);background:var(--dsw-alias-bg-base)}
+.orc-switch:hover:not(:disabled){border-color:var(--dsw-alias-label-secondary)}
+.orc-switch:disabled{opacity:.45;cursor:not-allowed}
+.orc-switch:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:2px}
+.orc-apply{flex:none;appearance:none;border:1px solid var(--dsw-alias-border-l2);border-radius:7px;background:transparent;color:var(--dsw-alias-label-primary);font-family:inherit;font-size:12px;line-height:20px;padding:3px 10px;cursor:pointer;transition:border-color .15s ease,color .15s ease}
+.orc-apply:hover:not(:disabled){border-color:var(--dsw-alias-brand-primary);color:var(--dsw-alias-brand-primary)}
+.orc-apply:disabled{opacity:.5;cursor:not-allowed}
+.orc-foot{display:flex;align-items:baseline;justify-content:space-between;flex-wrap:wrap;gap:8px 14px;padding:2px 2px 0;min-height:18px}
+.orc-status{flex:1 1 220px;min-width:0;font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary)}
+.orc-foot-end{display:flex;align-items:center;flex-wrap:wrap;justify-content:flex-end;gap:10px;flex:0 1 auto;min-width:0}
+.orc-feedback{font-size:12px;line-height:18px;min-width:0}
+.orc-notice{margin:0;font-size:14px;line-height:22px;color:var(--dsw-alias-label-secondary)}
+.orc-error-block{display:flex;flex-direction:column;align-items:flex-start;gap:10px}
+.orc-warn{font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary)}
+@media (max-width:640px){.orc-role-head{flex-wrap:wrap}.orc-route{max-width:100%;align-items:flex-start;text-align:left}.orc-role-foot{flex-direction:column;align-items:stretch;gap:10px}}
+.orc-role-foot-col{display:flex;flex-direction:column;gap:8px;width:100%}
+.orc-menu-cell{display:flex;align-items:center;gap:6px;box-sizing:border-box;width:auto;min-width:100%;height:34px;padding:0 8px;border:none;border-radius:var(--dsw-radius-md,8px);background:transparent;color:var(--dsw-alias-label-primary);font-family:inherit;font-size:13px;line-height:20px;text-align:left;cursor:pointer}
+.orc-menu-cell:hover:not(:disabled),.orc-menu-cell:focus-visible{background:var(--dsw-alias-interactive-bg-hover,var(--dsw-alias-bg-layer-2));outline:none}
+.orc-menu-cell:disabled{color:var(--dsw-alias-label-dimmed,var(--dsw-alias-label-secondary));cursor:default}
+.orc-menu-cell-label{flex:0 0 auto;white-space:nowrap}
+.orc-menu-cell-value{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:right;color:var(--dsw-alias-label-tertiary,var(--dsw-alias-label-secondary))}
+.orc-menu-cell-chevron{flex:0 0 auto;display:inline-flex;align-items:center;justify-content:center;width:12px;height:12px;color:var(--dsw-alias-menu-icon,var(--dsw-alias-label-secondary))}
+.orc-menu-panel{position:fixed;box-sizing:border-box;display:flex;flex-direction:column;padding:4px;pointer-events:auto;z-index:1200;border:0;border-radius:var(--dsw-radius-lg,16px);--dsw-elevation-stroke-color:var(--dsw-alias-border-l1);box-shadow:var(--dsw-elevation-prominent);background:var(--dsw-specific-menu,var(--dsw-menu-surface-fill,var(--dsw-alias-bg-layer-1)));backdrop-filter:var(--dsw-menu-backdrop-filter,blur(40px) saturate(150%));-webkit-backdrop-filter:var(--dsw-menu-backdrop-filter,blur(40px) saturate(150%));color:var(--dsw-alias-label-primary);overflow:hidden;--dsh-scrollbar-thumb:var(--dsw-alias-scrollbar-bg-l2,var(--dsw-alias-border-l2));--dsh-scrollbar-thumb-hover:var(--dsw-alias-scrollbar-hover-l2,var(--dsw-alias-label-secondary))}
+.orc-menu-body{display:flex;flex-direction:column;flex:1 1 auto;min-height:0;overflow:hidden}
+.orc-menu-searchrow{position:relative;display:flex;align-items:center;gap:4px;flex-shrink:0;margin:2px 0 3px;padding:0 4px}
+.orc-menu-search{flex:1 1 auto;min-width:0;box-sizing:border-box;padding:5px 4px;border:0 solid transparent;border-radius:var(--dsw-radius-md,8px);background:transparent;color:inherit;font-family:inherit;font-size:12px;line-height:normal}
+.orc-menu-search-with-clear{padding-right:28px}
+.orc-menu-search::placeholder{color:var(--dsw-alias-label-caption,var(--dsw-alias-label-tertiary,var(--dsw-alias-label-secondary)))}
+.orc-menu-search:focus-visible{outline:none}
+.orc-menu-search-clear{position:absolute;top:50%;right:6px;transform:translateY(-50%);display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;padding:0;border:none;border-radius:50%;background:transparent;color:var(--dsw-alias-label-secondary);cursor:pointer}
+.orc-menu-search-clear:hover,.orc-menu-search-clear:focus-visible{outline:none;background:var(--dsw-alias-interactive-bg-hover,var(--dsw-alias-bg-layer-2))}
+.orc-menu-role-tag{flex:0 0 auto;font-size:11px;line-height:16px;padding:1px 6px;border-radius:var(--dsw-radius-xs,4px);color:var(--dsw-alias-label-tertiary,var(--dsw-alias-label-secondary));background:var(--dsw-alias-interactive-bg-hover)}
+.orc-menu-role-bar{flex-shrink:0;padding:4px 7px 2px;font-size:11px;line-height:16px;color:var(--dsw-alias-label-tertiary,var(--dsw-alias-label-secondary))}
+.orc-menu-list{display:flex;flex-direction:column;flex:1 1 auto;min-height:0;overflow-x:hidden;overflow-y:auto}
+.orc-menu-group{padding:6px 7px 2px;font-size:11px;line-height:16px;color:var(--dsw-alias-label-tertiary,var(--dsw-alias-label-secondary))}
+.orc-menu-option{box-sizing:border-box;display:flex;align-items:center;gap:6px;width:auto;min-width:100%;min-height:34px;padding:5px 7px;border:none;border-radius:var(--dsw-radius-md,8px);outline:none;background:transparent;color:inherit;font-family:inherit;font-size:13px;line-height:18px;font-weight:400;text-align:left;cursor:pointer}
+.orc-menu-option:focus-visible,.orc-menu-option-active:not(:disabled),.orc-menu-option:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover,var(--dsw-alias-bg-layer-2));outline:none}
+.orc-menu-option:disabled{color:var(--dsw-alias-label-dimmed,var(--dsw-alias-label-secondary));cursor:default}
+.orc-menu-option-name{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.orc-menu-check{display:grid;place-items:center;flex:0 0 14px;color:var(--dsw-alias-label-primary)}
+.orc-menu-effort-bar{flex:0 0 auto;display:flex;flex-direction:column;gap:5px;margin-top:4px;padding:7px 7px 4px;border-top:0.5px solid var(--dsw-alias-border-l2)}
+.orc-menu-effort-label{font-size:11px;line-height:16px;color:var(--dsw-alias-label-tertiary,var(--dsw-alias-label-secondary))}
+.orc-menu-effort-chips{display:flex;flex-wrap:wrap;gap:4px}
+.orc-menu-chip{display:inline-flex;align-items:center;justify-content:center;height:24px;padding:0 9px;border:1px solid transparent;border-radius:var(--dsw-radius-sm,8px);background:transparent;color:var(--dsw-alias-label-secondary);font-family:inherit;font-size:12px;line-height:16px;cursor:pointer;transition:background .12s ease,border-color .12s ease,color .12s ease}
+.orc-menu-chip:hover:not(:disabled),.orc-menu-chip:focus-visible{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary);outline:none}
+.orc-menu-chip[aria-checked="true"]{border-color:var(--dsw-alias-border-l3,var(--dsw-alias-border-l2));background:var(--dsw-alias-interactive-bg-active,var(--dsw-alias-interactive-bg-hover));color:var(--dsw-alias-label-primary);font-weight:500}
+.orc-menu-chip:disabled{opacity:.5;cursor:default}
+.orc-menu-effort-none{font-size:11px;line-height:16px;color:var(--dsw-alias-label-tertiary,var(--dsw-alias-label-secondary))}
+.orc-menu-note{padding:8px;font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary,var(--dsw-alias-label-secondary))}
+.orc-menu-error{padding:6px 8px;border-radius:var(--dsw-radius-md,8px);background:var(--dsw-alias-interactive-bg-hover-danger,var(--dsw-alias-bg-layer-2));color:var(--dsw-alias-state-error-primary);font-size:12px;line-height:18px}
+.orc-trigger-label{display:inline-flex;align-items:center;gap:5px;min-width:0;max-width:100%}
+span:has(> [data-provider-id="orchestrator"]) + span[class*="triggerEffort"]{display:none !important}
+.orc-trigger-name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.orc-phase-pill{flex:none;display:inline-flex;align-items:center;padding:0 5px;height:16px;border-radius:var(--dsw-radius-sm,5px);font-size:11px;line-height:16px;font-weight:500;border:1px solid var(--dsw-alias-border-l2);color:var(--dsw-alias-label-secondary)}
+.orc-phase-pill[data-phase="plan"]{border-color:var(--dsw-alias-brand-primary);color:var(--dsw-alias-brand-primary)}
+.orc-phase-pill[data-phase="execute"]{border-color:var(--dsw-alias-state-success-primary);color:var(--dsw-alias-state-success-primary)}
+.orc-phase-pill[data-phase="review"]{border-color:var(--dsw-alias-state-warn-label,var(--dsw-alias-brand-primary));color:var(--dsw-alias-state-warn-label,var(--dsw-alias-brand-primary))}
+.orc-badged-name{display:inline-flex;align-items:center;max-width:100%;gap:4px;white-space:nowrap}
+.orc-badged-name-text{min-width:0;overflow:hidden;text-overflow:ellipsis}
+.orc-model-badge{flex:none;padding:0 5px;border-radius:var(--dsw-radius-sm,5px);font-size:11px;line-height:16px;border:1px solid var(--dsw-alias-border-l2);color:var(--dsw-alias-label-secondary)}
+.orc-role-clear{margin-top:4px;font-size:11px;padding:1px 7px;line-height:16px}
+.orc-fb-wrap{display:flex;flex-direction:column;gap:6px;padding-top:6px;border-top:1px solid var(--dsw-alias-border-l2)}
+.orc-fb-head{display:flex;flex-direction:column;gap:2px}
+.orc-fb-list{display:flex;flex-direction:column;gap:6px}
+.orc-fb-item{display:flex;align-items:center;gap:6px;padding:4px 8px;border-radius:8px;border:1px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-base);font-size:12px;line-height:18px;color:var(--dsw-alias-label-primary)}
+.orc-fb-name{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.orc-fb-effort{flex:0 0 auto;width:96px}
+.orc-fb-select{height:26px;line-height:24px;font-size:11px;padding:0 22px 0 8px}
+.orc-fb-moves{display:inline-flex;align-items:center;gap:2px;flex:0 0 auto}
+.orc-fb-move{border:1px solid var(--dsw-alias-border-l2);border-radius:5px;background:transparent;color:var(--dsw-alias-label-secondary);cursor:pointer;padding:0 5px;height:22px;font-size:11px;line-height:20px}
+.orc-fb-move:hover:not(:disabled){border-color:var(--dsw-alias-brand-primary);color:var(--dsw-alias-brand-primary)}
+.orc-fb-move:disabled{opacity:.35;cursor:not-allowed}
+.orc-fb-rm{border:none;background:transparent;color:var(--dsw-alias-label-secondary);cursor:pointer;padding:0 4px;font-size:14px;line-height:1}
+.orc-fb-rm:hover{color:var(--dsw-alias-state-error-primary)}
+.orc-fb-add{min-width:160px;max-width:260px}
+.orc-rev-notice{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 10px;border-radius:8px;border:1px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-base)}
+.orc-preset-row{display:flex;flex-wrap:wrap;align-items:center;gap:6px}
+.orc-preset-custom{margin-left:4px}
+.orc-preset-btn{appearance:none;border:1px solid var(--dsw-alias-border-l2);border-radius:8px;background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-secondary);font-family:inherit;font-size:12px;line-height:20px;padding:4px 12px;cursor:pointer;transition:border-color .15s ease,color .15s ease,background .15s ease}
+.orc-preset-btn:hover{border-color:var(--dsw-alias-label-secondary);color:var(--dsw-alias-label-primary)}
+.orc-preset-btn[data-active="true"]{border-color:var(--dsw-alias-brand-primary);color:var(--dsw-alias-brand-primary);background:var(--dsw-alias-bg-layer-2);font-weight:500}
+.orc-input{width:100%;box-sizing:border-box;height:32px;padding:0 10px;border:1px solid var(--dsw-alias-border-l2);border-radius:8px;background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-primary);font-family:inherit;font-size:12px}
+.orc-input:focus-visible,.orc-textarea:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:1px;border-color:var(--dsw-alias-brand-primary)}
+.orc-textarea{width:100%;box-sizing:border-box;padding:8px 10px;border:1px solid var(--dsw-alias-border-l2);border-radius:8px;background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-primary);font-family:inherit;font-size:12px;line-height:18px;resize:vertical}
+.orc-trace-box{display:flex;flex-direction:column;gap:4px;margin-top:4px;padding:6px 8px 4px;border-top:0.5px solid var(--dsw-alias-border-l2)}
+.orc-trace-head{font-size:11px;line-height:16px;font-weight:500;color:var(--dsw-alias-label-tertiary,var(--dsw-alias-label-secondary))}
+.orc-trace-list{display:flex;flex-direction:column;gap:3px}
+.orc-trace-row{display:flex;align-items:center;gap:6px;font-size:11px;line-height:16px;color:var(--dsw-alias-label-secondary)}
+.orc-trace-badge{flex:0 0 auto;padding:0 5px;border-radius:var(--dsw-radius-sm,4px);border:1px solid var(--dsw-alias-border-l2);font-size:10px;line-height:14px;font-weight:500}
+.orc-trace-badge[data-phase="plan"]{border-color:var(--dsw-alias-brand-primary);color:var(--dsw-alias-brand-primary)}
+.orc-trace-badge[data-phase="execute"]{border-color:var(--dsw-alias-state-success-primary);color:var(--dsw-alias-state-success-primary)}
+.orc-trace-badge[data-phase="review"]{border-color:var(--dsw-alias-state-warn-label,var(--dsw-alias-brand-primary));color:var(--dsw-alias-state-warn-label,var(--dsw-alias-brand-primary))}
+.orc-trace-model{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--dsw-alias-label-primary)}
+.orc-trace-meta{flex:0 0 auto;white-space:nowrap;color:var(--dsw-alias-label-tertiary,var(--dsw-alias-label-secondary))}
+.orc-live-pill{display:inline-flex;align-items:center;gap:5px;flex:0 1 auto;height:24px;max-width:clamp(96px,22vw,220px);min-width:0;overflow:hidden;padding:0 9px 0 7px;border-radius:999px;border:1px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-layer-1);font-size:11px;line-height:16px;white-space:nowrap;user-select:none;box-sizing:border-box}
+.orc-live-pill[data-phase="plan"]{border-color:var(--dsw-alias-brand-primary);color:var(--dsw-alias-brand-primary)}
+.orc-live-pill[data-phase="execute"]{border-color:var(--dsw-alias-state-success-primary);color:var(--dsw-alias-state-success-primary)}
+.orc-live-pill[data-phase="review"]{border-color:var(--dsw-alias-state-warn-label,var(--dsw-alias-brand-primary));color:var(--dsw-alias-state-warn-label,var(--dsw-alias-brand-primary))}
+.orc-live-spinner{flex:none;width:11px;height:11px;border-radius:50%;border:1.5px solid var(--dsw-alias-border-l2);border-top-color:currentColor;box-sizing:border-box;animation:orc-live-spin .9s linear infinite}
+.orc-live-phase{flex:0 0 auto;font-weight:600}
+.orc-live-sep{flex:0 0 auto;opacity:.45;color:var(--dsw-alias-label-secondary)}
+.orc-live-model{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;color:var(--dsw-alias-label-primary);font-weight:500}
+@keyframes orc-live-spin{to{transform:rotate(360deg)}}
+@media (max-width:640px){.orc-live-sep,.orc-live-model{display:none}.orc-live-pill{padding:0 7px}}
+@media (prefers-reduced-motion:reduce){.orc-live-spinner{animation:none}}
+`
+
+    // ----------------------------------------------------------------- mount
+
+    return {
+      inject: ['slots', 'remote', 'remote.session'],
+      apply(ctx) {
+        pluginContext = ctx
+
+        ctx.effect(() => {
+          const tag = document.createElement('style')
+          tag.dataset.plugin = 'dsh-orchestrator'
+          tag.textContent = STYLES
+          document.head.appendChild(tag)
+          return () => { tag.remove() }
+        }, 'dsh-orchestrator: page styles')
+
+        ctx.effect(() => {
+          const root = document.documentElement
+          const sync = () => { adoptLanguage(detectLanguage()) }
+          let observer
+          if (typeof MutationObserver === 'function') {
+            observer = new MutationObserver(sync)
+            observer.observe(root, { attributes: true, attributeFilter: ['lang'] })
+          }
+          return () => { if (observer !== undefined) observer.disconnect() }
+        }, 'dsh-orchestrator: locale follow')
+
+        ctx.effect(
+          () => ctx.remote.$on('llm/adapters-updated', invalidateCatalog),
+          'dsh-orchestrator: catalog invalidations',
+        )
+
+        ctx.slots.inject('settings.section', () => ctx.slots.register({
+          name: 'settings.section',
+          id: 'orchestrator',
+          order: 30,
+          label: () => text.navLabel,
+        }, wrapBoundary(OrchestratorPage)))
+
+        ctx.slots.inject('shell.overlay', () => ctx.slots.register({
+          name: 'shell.overlay',
+          id: 'orchestrator.role-picker',
+        }, wrapBoundary(RolePickerOverlay)))
+
+        ctx.slots.inject('conversation.input.model.options', () => ctx.slots.register({
+          name: 'conversation.input.model.options',
+          id: 'orchestrator-roles',
+          order: -1,
+        }, wrapBoundary(OrchestratorRoleOptions)))
+
+        ctx.slots.inject('conversation.input.right', () => ctx.slots.register({
+          name: 'conversation.input.right',
+          id: 'orchestrator-live-status',
+          order: -20,
+        }, wrapBoundary(OrchestratorLiveIndicator)))
+      },
+    }
+  },
+})

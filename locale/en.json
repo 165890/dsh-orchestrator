@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Orchestrator",
+    "description": "Multi-brain orchestration across Read-only Plan, Execute, and optional Adversarial Review, with per-role automatic fallback chains, configurable guardrail presets, and a pre-delivery Verification Gate."
+  }
+}

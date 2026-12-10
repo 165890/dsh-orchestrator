@@ -1,0 +1,717 @@
+export const PHASES = ['plan', 'execute', 'review']
+export const WORKFLOW_EVENT_TYPE = 'plugin:dsh-orchestrator/workflow'
+export const MAX_EXEC_STEPS = 20
+export const MAX_CONSECUTIVE_ERROR_STEPS = 3
+export const PLAN_NUDGE_STEPS = 8
+export const MAX_REVIEW_ROUNDS = 2
+
+export const DEFAULT_LIMITS = Object.freeze({
+  maxExecSteps: MAX_EXEC_STEPS,
+  maxConsecutiveErrorSteps: MAX_CONSECUTIVE_ERROR_STEPS,
+  planNudgeSteps: PLAN_NUDGE_STEPS,
+  maxReviewRounds: MAX_REVIEW_ROUNDS,
+})
+
+export const GUARDRAIL_PRESETS = Object.freeze({
+  agile: Object.freeze({
+    maxExecSteps: 15,
+    maxConsecutiveErrorSteps: 3,
+    planNudgeSteps: 6,
+    maxReviewRounds: 1,
+    requireFinalReview: false,
+    verificationGateEnabled: false,
+  }),
+  balanced: Object.freeze({
+    maxExecSteps: 20,
+    maxConsecutiveErrorSteps: 3,
+    planNudgeSteps: 8,
+    maxReviewRounds: 2,
+    requireFinalReview: false,
+    verificationGateEnabled: true,
+  }),
+  strict: Object.freeze({
+    maxExecSteps: 20,
+    maxConsecutiveErrorSteps: 2,
+    planNudgeSteps: 8,
+    maxReviewRounds: 3,
+    requireFinalReview: true,
+    verificationGateEnabled: true,
+  }),
+  autonomous: Object.freeze({
+    maxExecSteps: 40,
+    maxConsecutiveErrorSteps: 4,
+    planNudgeSteps: 12,
+    maxReviewRounds: 3,
+    requireFinalReview: true,
+    verificationGateEnabled: true,
+  }),
+})
+
+function clampInt(value, min, max, fallback) {
+  const num = Number(value)
+  if (!Number.isFinite(num)) return fallback
+  const int = Math.round(num)
+  if (int < min) return min
+  if (int > max) return max
+  return int
+}
+
+export function normalizeLimits(raw) {
+  const src = raw !== null && typeof raw === 'object' ? raw : {}
+  return {
+    maxExecSteps: clampInt(src.maxExecSteps, 5, 100, DEFAULT_LIMITS.maxExecSteps),
+    maxConsecutiveErrorSteps: clampInt(src.maxConsecutiveErrorSteps, 1, 10, DEFAULT_LIMITS.maxConsecutiveErrorSteps),
+    planNudgeSteps: clampInt(src.planNudgeSteps, 3, 30, DEFAULT_LIMITS.planNudgeSteps),
+    maxReviewRounds: clampInt(src.maxReviewRounds, 1, 5, DEFAULT_LIMITS.maxReviewRounds),
+  }
+}
+
+const MAX_PLAN_CHARS = 8000
+const MAX_REPORT_CHARS = 4000
+const SHELL_BANNED_RE = /[\r\n;&><`{}\0]|\$\(|\|\|/
+const GIT_DANGEROUS_FLAGS_RE = /(?:^|\s)(?:-c|--config|--output|-o)(?:=|\s|$)/i
+const GIT_READ_SUBCOMMANDS_RE = /^git\s+(?:status|diff|log|show|rev-parse|ls-files|describe)(?:\s|$)/i
+const GIT_BRANCH_READ_RE = /^git\s+branch(?:\s+(?:--show-current|-a|--all|-r|--remotes|-v|-vv|--list))*$/i
+const GIT_TAG_READ_RE = /^git\s+tag(?:\s+(?:-l|--list))?$/i
+const GIT_REMOTE_READ_RE = /^git\s+remote(?:\s+(?:-v|--verbose|show(?:\s+\S+)?))?$/i
+const FS_READ_COMMANDS_RE = /^(?:pwd|get-location|ls|dir|get-childitem|cat|type|get-content|head|tail|wc|stat|file|which|where|where\.exe|get-command|tree|findstr|rg|select-string|test-path|get-item|get-itemproperty)(?:\s|$)/i
+const NODE_CHECK_RE = /^node\s+--check\s+\S/
+const TSC_NOEMIT_RE = /^tsc\b.*\s--noemit(?:\s|$)/i
+const VERSION_CHECK_RE = /^(?:(?:node|npm|pnpm|python|python3|git|rustc|cargo)\s+(?:--version|-v|-V)|go\s+version)$/i
+const PIPE_FILTER_RE = /^(?:select-object|select|format-table|ft|format-list|fl|where-object|where|sort-object|sort|measure-object|measure|group-object|group|select-string|findstr|rg|grep|head|tail|wc|uniq|out-string|convertto-json|convertfrom-json|more)(?:\s|$)/i
+
+const SHELL_TOOL_NAMES = new Set(['pwsh', 'powershell', 'bash', 'shell', 'run_command', 'terminal'])
+const FILE_MUTATION_TOOL_NAMES = new Set([
+  'write', 'write_file', 'edit', 'edit_file', 'str_replace_editor',
+  'apply_patch', 'fs_write', 'create_file', 'delete_file', 'patch',
+  'multi_edit', 'replace_file_content', 'multi_replace_file_content',
+])
+
+const VERIFICATION_COMMAND_RE = /^(?:(?:npm|pnpm|yarn|bun)\s+(?:test|run\s+(?:test|build|lint|typecheck|check|verify)(?::\S*)?)|npx\s+(?:tsc|vitest|jest|eslint|biome|playwright)\b|tsc(?:\s|$)|(?:python|python3|py)\s+-m\s+(?:pytest|unittest|py_compile)\b|pytest(?:\s|$)|cargo\s+(?:test|check|clippy|build)(?:\s|$)|go\s+(?:test|vet|build)(?:\s|$)|dotnet\s+(?:test|build)(?:\s|$)|mvn\s+(?:test|compile|verify)(?:\s|$)|gradle\s+(?:test|build|check)(?:\s|$)|(?:jest|vitest|mocha|eslint|biome|ruff|flake8|mypy)(?:\s|$)|node\s+(?:--check|--test)(?:\s|$)|node\s+.*test.*\.(?:m?js|cjs)(?:\s|$))/i
+const SAFE_REVIEW_VERIFY_HEAD_RE = /^(?:(?:npm|pnpm|yarn|bun)\s+(?:test|run\s+(?:test|lint|typecheck|check|verify)(?::\S*)?)|npx\s+(?:tsc|vitest|jest|eslint|biome)\b|tsc(?:\s|$)|(?:python|python3|py)\s+-m\s+(?:pytest|unittest|py_compile)\b|pytest(?:\s|$)|cargo\s+(?:test|check|clippy)(?:\s|$)|go\s+(?:test|vet)(?:\s|$)|dotnet\s+test(?:\s|$)|(?:jest|vitest|mocha|eslint|biome|ruff|flake8|mypy)(?:\s|$)|node\s+(?:--check|--test)(?:\s|$))/i
+const PS_ERROR_PREF_RE = /^\$ErrorActionPreference\s*=\s*'(?:Continue|SilentlyContinue)'$/i
+const SAFE_ECHO_LINE_RE = /^(?:Write-Output|echo)\s+'[^'$`;|><{}]*'$/i
+
+function isReadOnlyHead(segment) {
+  if (/^git(?:\s|$)/i.test(segment)) {
+    if (GIT_DANGEROUS_FLAGS_RE.test(segment)) return false
+    return (
+      GIT_READ_SUBCOMMANDS_RE.test(segment) ||
+      GIT_BRANCH_READ_RE.test(segment) ||
+      GIT_TAG_READ_RE.test(segment) ||
+      GIT_REMOTE_READ_RE.test(segment) ||
+      VERSION_CHECK_RE.test(segment)
+    )
+  }
+  return (
+    FS_READ_COMMANDS_RE.test(segment) ||
+    NODE_CHECK_RE.test(segment) ||
+    TSC_NOEMIT_RE.test(segment) ||
+    VERSION_CHECK_RE.test(segment)
+  )
+}
+
+export function isReadOnlyShellCommand(command, options = {}) {
+  if (typeof command !== 'string') return false
+  const rawLines = command.split(/\r?\n/).map(line => line.trim()).filter(Boolean)
+  if (rawLines.length === 0) return false
+  const allowVerification = options?.allowVerification === true
+  let commandLines = 0
+
+  for (let idx = 0; idx < rawLines.length; idx += 1) {
+    const line = rawLines[idx]
+    if (line.startsWith('#')) continue
+    if (idx === 0 && PS_ERROR_PREF_RE.test(line)) continue
+    if (rawLines.length > 1 && SAFE_ECHO_LINE_RE.test(line)) continue
+
+    const cleaned = line.replace(/(^|\s)2>&1(?=\s|\||$)/g, '$1').trim()
+    if (cleaned === '' || SHELL_BANNED_RE.test(cleaned)) return false
+    const segments = cleaned.split('|').map(part => part.trim())
+    if (segments.some(part => part === '')) return false
+    const headOk = isReadOnlyHead(segments[0]) || (allowVerification && SAFE_REVIEW_VERIFY_HEAD_RE.test(segments[0]))
+    if (!headOk) return false
+    for (let i = 1; i < segments.length; i += 1) {
+      if (!PIPE_FILTER_RE.test(segments[i])) return false
+    }
+    commandLines += 1
+  }
+  return commandLines > 0
+}
+
+export function isVerificationShellCommand(command) {
+  if (typeof command !== 'string') return false
+  const trimmed = command.trim()
+  if (trimmed === '') return false
+  // Split simple chained verification commands (e.g. `node --check a.js && node test.mjs`)
+  const parts = trimmed.split(/(?:&&|;|\|\|)/).map(p => p.trim()).filter(Boolean)
+  if (parts.length === 0) return false
+  return parts.some(part => VERIFICATION_COMMAND_RE.test(part))
+}
+
+function extractCommandText(args) {
+  let parsed = args
+  if (typeof parsed === 'string') {
+    try {
+      parsed = JSON.parse(parsed)
+    } catch {
+      return parsed
+    }
+  }
+  if (parsed === null || typeof parsed !== 'object') return ''
+  const cmd = parsed.command ?? parsed.cmd ?? parsed.CommandLine
+  return typeof cmd === 'string' ? cmd : ''
+}
+
+export function isMutationToolCall(name, args) {
+  if (typeof name !== 'string' || name === '') return false
+  if (FILE_MUTATION_TOOL_NAMES.has(name)) return true
+  if (SHELL_TOOL_NAMES.has(name)) {
+    const cmd = extractCommandText(args)
+    if (cmd.trim() === '') return false
+    return !isReadOnlyShellCommand(cmd) && !isVerificationShellCommand(cmd)
+  }
+  return false
+}
+
+export function isVerificationToolCall(name, args) {
+  if (typeof name !== 'string' || name === '') return false
+  if (!SHELL_TOOL_NAMES.has(name)) return false
+  return isVerificationShellCommand(extractCommandText(args))
+}
+
+function clip(text, limit) {
+  if (typeof text !== 'string') return ''
+  const trimmed = text.trim()
+  if (trimmed === '') return ''
+  return trimmed.length > limit ? `${trimmed.slice(0, limit)}\n…(已截断)` : trimmed
+}
+
+const MAX_TRACE_ITEMS = 12
+
+function eventTimeOf(event) {
+  if (typeof event?.time === 'number' && Number.isFinite(event.time)) return event.time
+  if (typeof event?.data?.at === 'number' && Number.isFinite(event.data.at)) return event.data.at
+  return 0
+}
+
+function calcDuration(start, end) {
+  if (typeof start !== 'number' || typeof end !== 'number') return 0
+  if (start <= 0 || end < start) return 0
+  return end - start
+}
+
+function firstLineClip(text, limit = 80) {
+  if (typeof text !== 'string') return ''
+  const line = text.trim().split(/\r?\n/)[0]?.trim() ?? ''
+  if (line === '') return ''
+  return line.length > limit ? `${line.slice(0, limit - 1)}…` : line
+}
+
+function pushTrace(trace, entry) {
+  const list = Array.isArray(trace) ? trace : []
+  const next = [...list, entry]
+  return next.length > MAX_TRACE_ITEMS ? next.slice(next.length - MAX_TRACE_ITEMS) : next
+}
+
+export function initialWorkflow() {
+  return {
+    phase: 'idle',
+    suspended: null,
+    plan: null,
+    reviewReport: null,
+    reviewRounds: 0,
+    reviewFindings: null,
+    didMutateWorkspace: false,
+    didVerifyAfterLastMutation: false,
+    lastCheckpoint: null,
+    pendingToolNames: {},
+    cycles: 0,
+    handoffs: 0,
+    execSteps: 0,
+    consecutiveErrorSteps: 0,
+    stepHadError: false,
+    stepHadSuccess: false,
+    planSteps: 0,
+    trigger: null,
+    trace: [],
+    phaseStartedAt: 0,
+  }
+}
+
+const RESET_COUNTERS = { execSteps: 0, consecutiveErrorSteps: 0, stepHadError: false, stepHadSuccess: false, planSteps: 0 }
+
+export function reduceWorkflow(state, event, limits = DEFAULT_LIMITS) {
+  const effectiveLimits = normalizeLimits(limits)
+  const evTime = eventTimeOf(event)
+
+  if (event?.type === 'model/selection') {
+    if (event.data?.provider === 'orchestrator' && event.data?.model === 'dual-brain') {
+      if (state.phase !== 'idle') return state
+      return {
+        ...state,
+        phase: state.suspended ?? 'plan',
+        suspended: null,
+        phaseStartedAt: state.phaseStartedAt || evTime,
+      }
+    }
+    if (state.phase === 'idle') return state
+    return { ...state, phase: 'idle', suspended: state.phase }
+  }
+
+  if (event?.type === 'turn/start') {
+    if (state.phase === 'idle') return state
+    return {
+      ...state,
+      trace: [],
+      phaseStartedAt: evTime,
+    }
+  }
+
+  if (event?.type === 'turn/end') {
+    if (state.phase === 'idle') return state
+    const hadRelay = (state.trace?.length ?? 0) > 0 || state.phase === 'execute' || state.phase === 'review'
+    const finalSteps = state.phase === 'execute' ? (state.execSteps ?? 0) : (state.planSteps ?? 0)
+    const nextTrace = hadRelay
+      ? pushTrace(state.trace, {
+        phase: state.phase,
+        action: 'completed',
+        steps: finalSteps,
+        ...(state.phase === 'review' ? { round: state.reviewRounds ?? 1 } : {}),
+        durationMs: calcDuration(state.phaseStartedAt, evTime),
+        at: evTime,
+      })
+      : (state.trace ?? [])
+    return {
+      ...state,
+      phase: 'plan',
+      plan: null,
+      reviewReport: null,
+      reviewRounds: 0,
+      reviewFindings: null,
+      didMutateWorkspace: false,
+      didVerifyAfterLastMutation: false,
+      lastCheckpoint: null,
+      pendingToolNames: {},
+      cycles: state.cycles + (state.phase === 'execute' || state.phase === 'review' ? 1 : 0),
+      ...RESET_COUNTERS,
+      trigger: null,
+      trace: nextTrace,
+      phaseStartedAt: 0,
+    }
+  }
+
+  if (event?.type === 'user/message' && event.data?.source?.kind === 'user') {
+    if (state.phase === 'execute' || state.phase === 'review') {
+      return {
+        ...state,
+        phase: 'plan',
+        reviewReport: null,
+        reviewFindings: null,
+        trigger: 'user-message',
+        trace: pushTrace(state.trace, {
+          phase: state.phase,
+          action: 'user-message',
+          steps: state.phase === 'execute' ? (state.execSteps ?? 0) : (state.planSteps ?? 0),
+          durationMs: calcDuration(state.phaseStartedAt, evTime),
+          at: evTime,
+        }),
+        phaseStartedAt: evTime,
+        ...RESET_COUNTERS,
+        handoffs: state.handoffs + 1,
+      }
+    }
+    if (state.phase === 'plan' && state.trigger !== null && state.trigger !== 'user-message' && state.plan !== null) {
+      return { ...state, trigger: 'user-message' }
+    }
+    return state
+  }
+
+  if (event?.type === 'tool/result') {
+    if (state.phase !== 'execute') return state
+    const isError = event.data?.message?.isError === true || event.data?.isError === true
+    if (isError) {
+      if (state.stepHadError) return state
+      return { ...state, stepHadError: true }
+    }
+    if (state.stepHadSuccess) return state
+    return { ...state, stepHadSuccess: true }
+  }
+
+  if (event?.type === 'step/end') {
+    if (state.phase === 'plan' || state.phase === 'review') {
+      return {
+        ...state,
+        planSteps: (state.planSteps ?? 0) + 1,
+        phaseStartedAt: state.phaseStartedAt || evTime,
+      }
+    }
+    if (state.phase !== 'execute') return state
+    const failedStep = state.stepHadError === true && state.stepHadSuccess !== true
+    const nextErrorSteps = failedStep ? (state.consecutiveErrorSteps ?? 0) + 1 : 0
+    const nextSteps = (state.execSteps ?? 0) + 1
+    if (nextErrorSteps >= effectiveLimits.maxConsecutiveErrorSteps) {
+      return {
+        ...state,
+        phase: 'plan',
+        reviewReport: null,
+        trigger: 'repeated-errors',
+        trace: pushTrace(state.trace, {
+          phase: 'execute',
+          action: 'repeated-errors',
+          steps: nextSteps,
+          durationMs: calcDuration(state.phaseStartedAt, evTime),
+          at: evTime,
+        }),
+        phaseStartedAt: evTime,
+        ...RESET_COUNTERS,
+        handoffs: state.handoffs + 1,
+      }
+    }
+    if (nextSteps >= effectiveLimits.maxExecSteps) {
+      return {
+        ...state,
+        phase: 'plan',
+        reviewReport: null,
+        trigger: 'scheduled-review',
+        trace: pushTrace(state.trace, {
+          phase: 'execute',
+          action: 'scheduled-review',
+          steps: nextSteps,
+          durationMs: calcDuration(state.phaseStartedAt, evTime),
+          at: evTime,
+        }),
+        phaseStartedAt: evTime,
+        ...RESET_COUNTERS,
+        handoffs: state.handoffs + 1,
+      }
+    }
+    return {
+      ...state,
+      execSteps: nextSteps,
+      consecutiveErrorSteps: nextErrorSteps,
+      stepHadError: false,
+      stepHadSuccess: false,
+      phaseStartedAt: state.phaseStartedAt || evTime,
+    }
+  }
+
+  if ((event?.type !== WORKFLOW_EVENT_TYPE && event?.type !== 'orchestrator/workflow') || !event.data || typeof event.data !== 'object') {
+    return state
+  }
+  const data = event.data
+
+  if (data.phase === 'activate' && state.phase === 'idle') {
+    return {
+      ...state,
+      phase: state.suspended ?? 'plan',
+      suspended: null,
+      phaseStartedAt: state.phaseStartedAt || evTime,
+    }
+  }
+
+  if (data.phase === 'activity' && state.phase === 'execute') {
+    if (data.mutated === true) {
+      if (state.didMutateWorkspace && !state.didVerifyAfterLastMutation) return state
+      return { ...state, didMutateWorkspace: true, didVerifyAfterLastMutation: false }
+    }
+    if (data.verified === true) {
+      if (state.didVerifyAfterLastMutation) return state
+      return { ...state, didVerifyAfterLastMutation: true }
+    }
+    return state
+  }
+
+  // Planner -> Executor
+  if (data.phase === 'execute' && state.phase === 'plan' && typeof data.plan === 'string' && data.plan.trim()) {
+    return {
+      ...state,
+      phase: 'execute',
+      plan: data.plan.trim(),
+      reviewReport: null,
+      reviewFindings: null,
+      handoffs: state.handoffs + 1,
+      trace: pushTrace(state.trace, {
+        phase: 'plan',
+        action: 'handoff',
+        steps: (state.planSteps ?? 0) + 1,
+        durationMs: calcDuration(state.phaseStartedAt, evTime),
+        at: evTime,
+      }),
+      phaseStartedAt: evTime,
+      ...RESET_COUNTERS,
+      trigger: null,
+    }
+  }
+
+  // Executor -> Adversarial Reviewer
+  if (data.phase === 'review' && state.phase === 'execute') {
+    const reason = typeof data.reason === 'string' ? data.reason.trim() : ''
+    const report = typeof data.report === 'string'
+      ? data.report.trim()
+      : (typeof data.summary === 'string' ? data.summary.trim() : '')
+    const reviewReport = reason || report ? { reason, report } : null
+    return {
+      ...state,
+      phase: 'review',
+      reviewRounds: (state.reviewRounds ?? 0) + 1,
+      reviewReport,
+      reviewFindings: null,
+      trigger: typeof data.trigger === 'string' && data.trigger ? data.trigger : 'final-review',
+      handoffs: state.handoffs + 1,
+      trace: pushTrace(state.trace, {
+        phase: 'execute',
+        action: 'submit-review',
+        steps: (state.execSteps ?? 0) + 1,
+        durationMs: calcDuration(state.phaseStartedAt, evTime),
+        at: evTime,
+      }),
+      phaseStartedAt: evTime,
+      ...RESET_COUNTERS,
+    }
+  }
+
+  // Reviewer -> Executor (verdict: revise)
+  if (data.phase === 'execute' && state.phase === 'review') {
+    const findings = typeof data.findings === 'string' ? data.findings.trim() : ''
+    if (findings === '') return state
+    const detail = firstLineClip(findings)
+    if ((state.reviewRounds ?? 0) >= effectiveLimits.maxReviewRounds) {
+      return {
+        ...state,
+        phase: 'plan',
+        trigger: 'review-limit',
+        reviewReport: { reason: `审查轮次已达上限（${effectiveLimits.maxReviewRounds} 轮），交由规划模型裁决`, report: findings },
+        reviewFindings: null,
+        handoffs: state.handoffs + 1,
+        trace: pushTrace(state.trace, {
+          phase: 'review',
+          action: 'review-limit',
+          round: state.reviewRounds ?? 1,
+          steps: (state.planSteps ?? 0) + 1,
+          durationMs: calcDuration(state.phaseStartedAt, evTime),
+          at: evTime,
+          ...(detail === '' ? {} : { detail }),
+        }),
+        phaseStartedAt: evTime,
+        ...RESET_COUNTERS,
+      }
+    }
+    return {
+      ...state,
+      phase: 'execute',
+      reviewFindings: findings,
+      didVerifyAfterLastMutation: false,
+      trigger: null,
+      handoffs: state.handoffs + 1,
+      trace: pushTrace(state.trace, {
+        phase: 'review',
+        action: 'revise',
+        round: state.reviewRounds ?? 1,
+        steps: (state.planSteps ?? 0) + 1,
+        durationMs: calcDuration(state.phaseStartedAt, evTime),
+        at: evTime,
+        ...(detail === '' ? {} : { detail }),
+      }),
+      phaseStartedAt: evTime,
+      ...RESET_COUNTERS,
+    }
+  }
+
+  // Reviewer -> Planner (verdict: escalate)
+  if (data.phase === 'plan' && state.phase === 'review') {
+    const reason = typeof data.reason === 'string' && data.reason.trim()
+      ? data.reason.trim()
+      : '审查模型发现架构或设计层面的问题，升级回规划模型'
+    const findings = typeof data.findings === 'string' ? data.findings.trim() : ''
+    const detail = firstLineClip(findings || reason)
+    return {
+      ...state,
+      phase: 'plan',
+      reviewReport: { reason, report: findings },
+      reviewFindings: null,
+      trigger: typeof data.trigger === 'string' && data.trigger ? data.trigger : 'review-escalate',
+      handoffs: state.handoffs + 1,
+      trace: pushTrace(state.trace, {
+        phase: 'review',
+        action: 'escalate',
+        round: state.reviewRounds ?? 1,
+        steps: (state.planSteps ?? 0) + 1,
+        durationMs: calcDuration(state.phaseStartedAt, evTime),
+        at: evTime,
+        ...(detail === '' ? {} : { detail }),
+      }),
+      phaseStartedAt: evTime,
+      ...RESET_COUNTERS,
+    }
+  }
+
+  if (data.phase === 'checkpoint' && typeof data.hash === 'string' && data.hash !== '') {
+    return {
+      ...state,
+      lastCheckpoint: {
+        hash: data.hash,
+        shortHash: data.shortHash ?? data.hash.slice(0, 8),
+        kind: data.kind ?? 'head',
+        branch: data.branch ?? '',
+        cwd: data.cwd ?? '',
+        at: data.at ?? 0,
+      },
+    }
+  }
+
+  // Executor -> Planner (handback / plan review)
+  if (data.phase === 'plan' && state.phase === 'execute') {
+    const trigger = typeof data.trigger === 'string' && data.trigger ? data.trigger : 'executor-handback'
+    const reason = typeof data.reason === 'string' ? data.reason.trim() : ''
+    const report = typeof data.report === 'string'
+      ? data.report.trim()
+      : (typeof data.summary === 'string' ? data.summary.trim() : '')
+    const reviewReport = reason || report ? { reason, report } : null
+    const detail = firstLineClip(reason)
+    return {
+      ...state,
+      phase: 'plan',
+      reviewReport,
+      trigger,
+      handoffs: state.handoffs + 1,
+      trace: pushTrace(state.trace, {
+        phase: 'execute',
+        action: trigger,
+        steps: (state.execSteps ?? 0) + 1,
+        durationMs: calcDuration(state.phaseStartedAt, evTime),
+        at: evTime,
+        ...(detail === '' ? {} : { detail }),
+      }),
+      phaseStartedAt: evTime,
+      ...RESET_COUNTERS,
+    }
+  }
+
+  if (data.phase === 'complete' && state.phase !== 'idle') {
+    return {
+      ...state,
+      phase: 'plan',
+      plan: null,
+      reviewReport: null,
+      reviewRounds: 0,
+      reviewFindings: null,
+      didMutateWorkspace: false,
+      didVerifyAfterLastMutation: false,
+      trigger: null,
+      cycles: state.cycles + 1,
+      ...RESET_COUNTERS,
+    }
+  }
+  return state
+}
+
+/** Static protocol text: identical in every phase so the prompt cache stays warm. */
+export function protocolSectionText() {
+  return [
+    '## Orchestrator 多脑编排协议',
+    '本会话由多个角色模型接力完成：规划模型（plan 阶段）负责想，执行模型（execute 阶段）负责做；若启用了独立审查模型（review 阶段），则由审查模型做对抗式验收。当前处于哪个阶段、你是谁，以对话末尾最新的 <system-reminder> 里的 `[Orchestrator · …]` 状态为准。',
+    '',
+    '- 过程简述与最终回复保持与用户一致的语言。',
+    '',
+    '### 规划阶段（plan）',
+    '- 只读：可读文件、检索、联网查资料、必要时向用户澄清；不得修改文件，不得运行有副作用的命令。',
+    '- 严禁越俎代庖：规划阶段只做查事实与定方案（明确改动文件、关键逻辑、边界条件与验证命令），不要在规划阶段编写完整实现代码或跑大规模压测/差分测试——把编码与验证留给执行模型，定好方案后尽快调用 orchestrator_exit_plan 交接。',
+    '- 规划深度与请求匹配：简单、已定论的追问不用再调研，直接答复或直接出计划；只有存在未定论的决策时才做有针对性的只读调查；会破坏现有接口时先查调用方与契约。',
+    '- 纯问答、解释、无需改动的审查、或已完成且已验证的事项：直接回答用户，不要交接。',
+    '- 需要改文件、构建、测试或跑有副作用的脚本时：调用 orchestrator_exit_plan，plan 中写清要改的文件与符号、具体改动、验证命令与预期输出、已知坑，以及 `Re-plan if:`（出现哪些情况必须交回重新规划）。',
+    '- 看到 `[plan review]` 时：你在复核执行/审查模型的结果。对照原计划与汇报，缺什么就用 orchestrator_exit_plan 下发仅含剩余事项的更新计划；已经完成并验证则直接向用户给出最终答复。复核时不要自己去做执行模型的活。',
+    '',
+    '### 执行阶段（execute）',
+    '- 按计划实施：搜索、修改文件、构建、测试并验证；不重复已完成的工作。',
+    '- 若系统要求最终验收或启用了验证门禁，请务必在交差前真实运行测试/构建命令并保留输出证据；未开启最终验收时，验证通过即可直接向用户给出最终答复。',
+    '- 若执行过程中把工作区改坏且需要无损恢复到交接前状态，可调用 orchestrator_rollback_checkpoint(confirm: true) 一键回滚至自动安全快照。',
+    '- 遇到 `Re-plan if:` 列出的情形、验证连续失败、接口或环境与计划假设不符、需要计划外的设计决策时，调用 orchestrator_plan_review，reason 写清阻碍，report 写已完成的事项与证据。',
+    '',
+    '### 独立对抗审查阶段（review）',
+    '- 只读对抗审查：严禁修改文件或运行有副作用的命令；允许运行只读测试/类型/语法核验命令（如 `node --test`、`pytest`、`tsc --noEmit`）独立复核结果。',
+    '- 必须亲自读取相关文件、检查 diff 与测试/构建实际输出，核验边界条件、潜在回归与未被证实的断言。',
+    '- 严格区分阻塞缺陷与非阻塞建议：仅在发现真实代码缺陷、契约/需求违背、回归风险、或未通过/缺少必要验证时才调用 orchestrator_review_verdict（verdict: "revise"）打回返工；注释措辞、风格润色等轻微瑕疵不要打回，直接在最终交付答复里顺带提醒即可。',
+    '- 若全部核心验收通过：直接向用户输出简洁清晰的最终答复与验收结论，无需调用工具。',
+    '- 若发现原计划存在架构/方案缺陷：调用 orchestrator_review_verdict（verdict: "escalate"），升级回规划模型重规划。',
+    '- 交付轨迹提示：若本回合发生过多脑交接，最终向用户交付时可在末尾附 1 行极简接力摘要（例如 `> 编排轨迹：规划 → 执行 → 审查（通过）`）；纯问答未交接时不附带。',
+  ].join('\n')
+}
+
+/** Dynamic per-phase state, delivered as a tail-of-history system reminder. */
+export function phaseContextText(wf, planner, executor, options = {}) {
+  if (wf === null || typeof wf !== 'object' || wf.phase === 'idle') return ''
+  const requireFinalReview = options?.requireFinalReview === true
+  const reviewer = typeof options?.reviewer === 'string' ? options.reviewer : ''
+  const limits = normalizeLimits(options?.limits)
+  const verificationGateEnabled = options?.verificationGateEnabled === true
+  const plan = clip(wf.plan, MAX_PLAN_CHARS)
+
+  if (wf.phase === 'execute') {
+    const gateNote = verificationGateEnabled
+      ? '（系统已开启交付验证门禁：改过代码后必须有真实测试/编译通过记录才能结束回合。）'
+      : ''
+    const reviewTarget = reviewer !== '' ? `独立审查模型 ${reviewer}` : `规划模型 ${planner}`
+    const instruction = requireFinalReview
+      ? `[Orchestrator · Execute Mode] 你是执行模型 ${executor}。按下面的计划实施并验证${gateNote}；完成全部计划步骤并通过验证后，不要直接向用户收尾，请调用 orchestrator_plan_review（kind 设为 "final-review"，reason 写明“实施与验证完成，请求最终验收”，report 写清改动清单与验证输出）交由${reviewTarget}把关；遇到 Re-plan if 情形、反复失败或计划外决策时调用 orchestrator_plan_review（kind 设为 "blocker"）。`
+      : `[Orchestrator · Execute Mode] 你是执行模型 ${executor}。按下面的计划实施并验证${gateNote}；验证通过后直接答复用户；遇到 Re-plan if 情形、反复失败或需要计划外决策时调用 orchestrator_plan_review。`
+    const findings = clip(wf.reviewFindings, MAX_REPORT_CHARS)
+    return [
+      instruction,
+      findings === '' ? '' : `\n### 独立审查模型退回意见（必须逐条修复并重新验证）\n${findings}`,
+      plan === '' ? '' : `\n### 当前计划\n${plan}`,
+    ].join('')
+  }
+
+  if (wf.phase === 'review') {
+    const activeReviewer = reviewer !== '' ? reviewer : planner
+    const round = wf.reviewRounds ?? 1
+    const reason = wf.reviewReport?.reason ?? ''
+    const report = clip(wf.reviewReport?.report, MAX_REPORT_CHARS)
+    const nudge = (wf.planSteps ?? 0) >= limits.planNudgeSteps
+      ? `\n[审查收敛提醒] 你已在审查阶段连续排查达到 ${limits.planNudgeSteps} 步。请尽快给出结论：通过则直接答复用户，需返工则调用 orchestrator_review_verdict。`
+      : ''
+    const lines = [
+      `[Orchestrator · Adversarial Review Mode] 你是独立对抗审查模型 ${activeReviewer}（第 ${round}/${limits.maxReviewRounds} 轮）。本阶段严格只读，你的职责是找茬与核验（可运行只读测试/检查命令），而不是替执行模型干活。`,
+      reason === '' ? '' : `交审说明：${reason}`,
+      '请先只读核对改动文件与测试/编译证据：仅因真实缺陷、契约违背或验证缺失而调用 orchestrator_review_verdict(verdict: "revise", findings)；轻微注释/风格瑕疵请直接放行并在答复中顺带提示；发现设计/方案性问题则调用 orchestrator_review_verdict(verdict: "escalate", findings)。',
+    ].filter(Boolean)
+    if (plan !== '') lines.push(`\n### 原计划\n${plan}`)
+    if (report !== '') lines.push(`\n### 执行模型汇报\n${report}`)
+    if (nudge !== '') lines.push(nudge)
+    return lines.join('\n')
+  }
+
+  const trigger = wf.trigger ?? null
+  const nudge = (wf.planSteps ?? 0) >= limits.planNudgeSteps
+    ? `\n[规划收敛提醒] 你已在规划阶段连续排查达到 ${limits.planNudgeSteps} 步。若关键决策已经明确，请立即调用 orchestrator_exit_plan 交由执行模型实施，避免继续泛泛探索；如遇必须由用户拍板的歧义，请直接询问用户。`
+    : ''
+  if (trigger === null) {
+    return `[Orchestrator · Plan Mode] 你是规划模型 ${planner}。当前为只读规划：可直接回答，或形成计划后调用 orchestrator_exit_plan 交给执行模型。${nudge}`
+  }
+  const reason = wf.reviewReport?.reason ?? ''
+  const report = clip(wf.reviewReport?.report, MAX_REPORT_CHARS)
+  const lines = []
+  if (trigger === 'executor-handback') {
+    lines.push(`[plan review] 执行模型请求规划复核${reason === '' ? '' : `：${reason}`}`)
+  } else if (trigger === 'scheduled-review') {
+    lines.push(`[plan review] 执行阶段已连续运行 ${limits.maxExecSteps} 步，系统自动交回规划复核进度。`)
+  } else if (trigger === 'repeated-errors') {
+    lines.push(`[plan review] 执行阶段已连续 ${limits.maxConsecutiveErrorSteps} 步全部工具调用失败，系统自动交回规划诊断原因并修正计划。`)
+  } else if (trigger === 'review-escalate') {
+    lines.push(`[plan review] 独立审查模型升级反馈${reason === '' ? '' : `：${reason}`}`)
+  } else if (trigger === 'review-limit') {
+    lines.push(`[plan review] 独立审查已达 ${limits.maxReviewRounds} 轮上限，请规划模型介入裁决或重规划。`)
+  } else if (trigger === 'user-message') {
+    lines.push('[plan review] 用户在执行过程中发来了新消息。请结合当前进度与用户最新意图，决定调整计划、继续剩余执行，或直接答复。')
+  } else {
+    lines.push('[plan review] 请复核当前进度。')
+  }
+  lines.push(`你是规划模型 ${planner}。本阶段只读：对照计划与证据复核；缺项用 orchestrator_exit_plan 下发剩余计划，已完成并验证则直接答复用户。`)
+  if (plan !== '') lines.push(`\n### 原计划\n${plan}`)
+  if (report !== '') {
+    const reportTitle = (trigger === 'review-escalate' || trigger === 'review-limit') ? '### 审查模型意见' : '### 执行模型汇报'
+    lines.push(`\n${reportTitle}\n${report}`)
+  }
+  if (nudge !== '') lines.push(nudge)
+  return lines.join('\n')
+}

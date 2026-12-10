@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Orchestrator 多脑编排",
+    "description": "支持规划（Plan）、执行（Execute）与可选独立对抗审查（Review）三脑协作，自带每角色自动 Fallback 降级链、可调护栏预设与交付前验证门禁（Verification Gate），并在模型选择器提供「Orchestrator」虚拟条目。"
+  }
+}
