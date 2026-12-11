@@ -47,7 +47,7 @@ https://github.com/165890/dsh-orchestrator
 
 ## 卸载 / Uninstall
 
-在 **插件** 页卸载 `dsh-orchestrator` 即可；如需清理配置，可手动删除 `~/.dsh/dsh-orchestrator.json`。
+在 **插件** 页卸载 `dsh-tribrain` 即可；如需清理配置，可手动删除 `~/.dsh/dsh-orchestrator.json`。
 
 ---
 

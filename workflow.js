@@ -1,6 +1,6 @@
 export const PHASES = ['plan', 'execute', 'review']
 export const WORKFLOW_EVENT_TYPE = 'plugin:dsh-orchestrator/workflow'
-export const MAX_EXEC_STEPS = 20
+export const MAX_EXEC_STEPS = 30
 export const MAX_CONSECUTIVE_ERROR_STEPS = 3
 export const PLAN_NUDGE_STEPS = 8
 export const MAX_REVIEW_ROUNDS = 2
@@ -22,7 +22,7 @@ export const GUARDRAIL_PRESETS = Object.freeze({
     verificationGateEnabled: false,
   }),
   balanced: Object.freeze({
-    maxExecSteps: 20,
+    maxExecSteps: 30,
     maxConsecutiveErrorSteps: 3,
     planNudgeSteps: 8,
     maxReviewRounds: 2,
@@ -68,13 +68,14 @@ export function normalizeLimits(raw) {
 
 const MAX_PLAN_CHARS = 8000
 const MAX_REPORT_CHARS = 4000
-const SHELL_BANNED_RE = /[\r\n;&><`{}\0]|\$\(|\|\|/
+const SHELL_BANNED_RE = /[\r\n&><`{}\0]|\$\(|\|\|/
 const GIT_DANGEROUS_FLAGS_RE = /(?:^|\s)(?:-c|--config|--output|-o)(?:=|\s|$)/i
 const GIT_READ_SUBCOMMANDS_RE = /^git\s+(?:status|diff|log|show|rev-parse|ls-files|describe)(?:\s|$)/i
 const GIT_BRANCH_READ_RE = /^git\s+branch(?:\s+(?:--show-current|-a|--all|-r|--remotes|-v|-vv|--list))*$/i
 const GIT_TAG_READ_RE = /^git\s+tag(?:\s+(?:-l|--list))?$/i
 const GIT_REMOTE_READ_RE = /^git\s+remote(?:\s+(?:-v|--verbose|show(?:\s+\S+)?))?$/i
 const FS_READ_COMMANDS_RE = /^(?:pwd|get-location|ls|dir|get-childitem|cat|type|get-content|head|tail|wc|stat|file|which|where|where\.exe|get-command|tree|findstr|rg|select-string|test-path|get-item|get-itemproperty)(?:\s|$)/i
+const SYS_READ_COMMANDS_RE = /^(?:(?:get-process|tasklist|get-ciminstance|get-wmiobject|netstat|get-nettcpconnection|get-service)(?:\s|$)|ipconfig(?:\s+\/all)?$)/i
 const NODE_CHECK_RE = /^node\s+--check\s+\S/
 const TSC_NOEMIT_RE = /^tsc\b.*\s--noemit(?:\s|$)/i
 const VERSION_CHECK_RE = /^(?:(?:node|npm|pnpm|python|python3|git|rustc|cargo)\s+(?:--version|-v|-V)|go\s+version)$/i
@@ -88,9 +89,35 @@ const FILE_MUTATION_TOOL_NAMES = new Set([
 ])
 
 const VERIFICATION_COMMAND_RE = /^(?:(?:npm|pnpm|yarn|bun)\s+(?:test|run\s+(?:test|build|lint|typecheck|check|verify)(?::\S*)?)|npx\s+(?:tsc|vitest|jest|eslint|biome|playwright)\b|tsc(?:\s|$)|(?:python|python3|py)\s+-m\s+(?:pytest|unittest|py_compile)\b|pytest(?:\s|$)|cargo\s+(?:test|check|clippy|build)(?:\s|$)|go\s+(?:test|vet|build)(?:\s|$)|dotnet\s+(?:test|build)(?:\s|$)|mvn\s+(?:test|compile|verify)(?:\s|$)|gradle\s+(?:test|build|check)(?:\s|$)|(?:jest|vitest|mocha|eslint|biome|ruff|flake8|mypy)(?:\s|$)|node\s+(?:--check|--test)(?:\s|$)|node\s+.*test.*\.(?:m?js|cjs)(?:\s|$))/i
-const SAFE_REVIEW_VERIFY_HEAD_RE = /^(?:(?:npm|pnpm|yarn|bun)\s+(?:test|run\s+(?:test|lint|typecheck|check|verify)(?::\S*)?)|npx\s+(?:tsc|vitest|jest|eslint|biome)\b|tsc(?:\s|$)|(?:python|python3|py)\s+-m\s+(?:pytest|unittest|py_compile)\b|pytest(?:\s|$)|cargo\s+(?:test|check|clippy)(?:\s|$)|go\s+(?:test|vet)(?:\s|$)|dotnet\s+test(?:\s|$)|(?:jest|vitest|mocha|eslint|biome|ruff|flake8|mypy)(?:\s|$)|node\s+(?:--check|--test)(?:\s|$))/i
+const SAFE_REVIEW_VERIFY_HEAD_RE = /^(?:(?:npm|pnpm|yarn|bun)\s+(?:test|run\s+(?:test|lint|typecheck|check|verify)(?::\S*)?)|npx\s+(?:tsc|vitest|jest|eslint|biome)\b|tsc(?:\s|$)|(?:python|python3|py)\s+-m\s+(?:pytest|unittest|py_compile)\b|(?:python|python3|py)\s+\S*(?:test|verify|check)\S*\.py(?:\s|$)|pytest(?:\s|$)|cargo\s+(?:test|check|clippy)(?:\s|$)|go\s+(?:test|vet)(?:\s|$)|dotnet\s+test(?:\s|$)|(?:jest|vitest|mocha|eslint|biome|ruff|flake8|mypy)(?:\s|$)|node\s+(?:--check|--test)(?:\s|$)|node\s+\S*(?:test|verify|check)\S*\.(?:m?js|cjs)(?:\s|$)|cmd\s+\/c\s+(?:"[^"&|;><`{}]*\s--check(?:\s+2>&1)?"|[^\s&|;><`{}]+\s--check)(?:\s|$))/i
 const PS_ERROR_PREF_RE = /^\$ErrorActionPreference\s*=\s*'(?:Continue|SilentlyContinue)'$/i
-const SAFE_ECHO_LINE_RE = /^(?:Write-Output|echo)\s+'[^'$`;|><{}]*'$/i
+const SAFE_CD_RE = /^(?:cd|Set-Location)\s+(?:-LiteralPath\s+|-Path\s+)?(?:'[^'$`;|><{}]*'|"[^"$`;|><{}]*"|[^\s&|;><`{}]+)$/i
+const SAFE_ENV_ENCODING_RE = /^\$env:(?:PYTHONIOENCODING|PYTHONUTF8|LC_ALL|LANG)\s*=\s*(?:'[A-Za-z0-9._-]+'|"[A-Za-z0-9._-]+")$/i
+const SAFE_ECHO_LINE_RE = /^(?:Write-Output|echo)\s+(?:'[^'$`;|><{}]*'|"[^"$`;|><{}]*")$/i
+
+function splitUnquotedSemicolons(line) {
+  const parts = []
+  let quote = null
+  let start = 0
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i]
+    if (quote !== null) {
+      if ((ch === '\\' || ch === '`') && i + 1 < line.length) {
+        i += 1
+        continue
+      }
+      if (ch === quote) quote = null
+    } else if (ch === '\'' || ch === '"') {
+      quote = ch
+    } else if (ch === ';') {
+      parts.push(line.slice(start, i).trim())
+      start = i + 1
+    }
+  }
+  if (quote !== null) return null
+  parts.push(line.slice(start).trim())
+  return parts
+}
 
 function isReadOnlyHead(segment) {
   if (/^git(?:\s|$)/i.test(segment)) {
@@ -105,6 +132,7 @@ function isReadOnlyHead(segment) {
   }
   return (
     FS_READ_COMMANDS_RE.test(segment) ||
+    SYS_READ_COMMANDS_RE.test(segment) ||
     NODE_CHECK_RE.test(segment) ||
     TSC_NOEMIT_RE.test(segment) ||
     VERSION_CHECK_RE.test(segment)
@@ -116,15 +144,21 @@ export function isReadOnlyShellCommand(command, options = {}) {
   const rawLines = command.split(/\r?\n/).map(line => line.trim()).filter(Boolean)
   if (rawLines.length === 0) return false
   const allowVerification = options?.allowVerification === true
-  let commandLines = 0
-
-  for (let idx = 0; idx < rawLines.length; idx += 1) {
-    const line = rawLines[idx]
+  const statements = []
+  for (const line of rawLines) {
     if (line.startsWith('#')) continue
-    if (idx === 0 && PS_ERROR_PREF_RE.test(line)) continue
-    if (rawLines.length > 1 && SAFE_ECHO_LINE_RE.test(line)) continue
+    const parts = splitUnquotedSemicolons(line)
+    if (parts === null || parts.some(part => part === '')) return false
+    for (const part of parts) statements.push(part)
+  }
+  if (statements.length === 0) return false
 
-    const cleaned = line.replace(/(^|\s)2>&1(?=\s|\||$)/g, '$1').trim()
+  let commandLines = 0
+  for (const stmt of statements) {
+    if (PS_ERROR_PREF_RE.test(stmt) || SAFE_CD_RE.test(stmt) || SAFE_ENV_ENCODING_RE.test(stmt)) continue
+    if (statements.length > 1 && SAFE_ECHO_LINE_RE.test(stmt)) continue
+
+    const cleaned = stmt.replace(/(^|\s)2>&1(?=\s|\||$)/g, '$1').trim()
     if (cleaned === '' || SHELL_BANNED_RE.test(cleaned)) return false
     const segments = cleaned.split('|').map(part => part.trim())
     if (segments.some(part => part === '')) return false
@@ -616,7 +650,7 @@ export function protocolSectionText() {
     '### 规划阶段（plan）',
     '- 只读：可读文件、检索、联网查资料、必要时向用户澄清；不得修改文件，不得运行有副作用的命令。',
     '- 严禁越俎代庖：规划阶段只做查事实与定方案（明确改动文件、关键逻辑、边界条件与验证命令），不要在规划阶段编写完整实现代码或跑大规模压测/差分测试——把编码与验证留给执行模型，定好方案后尽快调用 orchestrator_exit_plan 交接。',
-    '- 规划深度与请求匹配：简单、已定论的追问不用再调研，直接答复或直接出计划；只有存在未定论的决策时才做有针对性的只读调查；会破坏现有接口时先查调用方与契约。',
+    '- 规划深度与请求匹配：简单、已定论的追问不用再调研，直接答复或直接出计划；当用户未明确篇幅/详略（例如要速背模板还是全量笔记）时，先按精炼实用口径规划或简短向用户确认，避免未确认就启动超长全量提取；只有存在未定论的决策时才做有针对性的只读调查；会破坏现有接口时先查调用方与契约。',
     '- 纯问答、解释、无需改动的审查、或已完成且已验证的事项：直接回答用户，不要交接。',
     '- 需要改文件、构建、测试或跑有副作用的脚本时：调用 orchestrator_exit_plan，plan 中写清要改的文件与符号、具体改动、验证命令与预期输出、已知坑，以及 `Re-plan if:`（出现哪些情况必须交回重新规划）。',
     '- 看到 `[plan review]` 时：你在复核执行/审查模型的结果。对照原计划与汇报，缺什么就用 orchestrator_exit_plan 下发仅含剩余事项的更新计划；已经完成并验证则直接向用户给出最终答复。复核时不要自己去做执行模型的活。',
@@ -630,7 +664,7 @@ export function protocolSectionText() {
     '### 独立对抗审查阶段（review）',
     '- 只读对抗审查：严禁修改文件或运行有副作用的命令；允许运行只读测试/类型/语法核验命令（如 `node --test`、`pytest`、`tsc --noEmit`）独立复核结果。',
     '- 必须亲自读取相关文件、检查 diff 与测试/构建实际输出，核验边界条件、潜在回归与未被证实的断言。',
-    '- 严格区分阻塞缺陷与非阻塞建议：仅在发现真实代码缺陷、契约/需求违背、回归风险、或未通过/缺少必要验证时才调用 orchestrator_review_verdict（verdict: "revise"）打回返工；注释措辞、风格润色等轻微瑕疵不要打回，直接在最终交付答复里顺带提醒即可。',
+    '- 严格区分阻塞缺陷与非阻塞建议：仅在发现真实代码缺陷、契约/需求违背、回归风险、或未通过/缺少必要验证时才调用 orchestrator_review_verdict（verdict: "revise"）打回返工；若核心达标且仅剩注释措辞、格式润色、推测口径提示等轻微非阻塞瑕疵，严禁调用 orchestrator_review_verdict，必须直接向用户答复放行并在末尾顺带提示。',
     '- 若全部核心验收通过：直接向用户输出简洁清晰的最终答复与验收结论，无需调用工具。',
     '- 若发现原计划存在架构/方案缺陷：调用 orchestrator_review_verdict（verdict: "escalate"），升级回规划模型重规划。',
     '- 交付轨迹提示：若本回合发生过多脑交接，最终向用户交付时可在末尾附 1 行极简接力摘要（例如 `> 编排轨迹：规划 → 执行 → 审查（通过）`）；纯问答未交接时不附带。',
@@ -673,7 +707,7 @@ export function phaseContextText(wf, planner, executor, options = {}) {
     const lines = [
       `[Orchestrator · Adversarial Review Mode] 你是独立对抗审查模型 ${activeReviewer}（第 ${round}/${limits.maxReviewRounds} 轮）。本阶段严格只读，你的职责是找茬与核验（可运行只读测试/检查命令），而不是替执行模型干活。`,
       reason === '' ? '' : `交审说明：${reason}`,
-      '请先只读核对改动文件与测试/编译证据：仅因真实缺陷、契约违背或验证缺失而调用 orchestrator_review_verdict(verdict: "revise", findings)；轻微注释/风格瑕疵请直接放行并在答复中顺带提示；发现设计/方案性问题则调用 orchestrator_review_verdict(verdict: "escalate", findings)。',
+      '请先只读核对改动文件与测试/编译证据：仅因真实缺陷、契约违背或验证缺失而调用 orchestrator_review_verdict(verdict: "revise", findings)；仅存在轻微瑕疵时严禁调用 orchestrator_review_verdict，请直接回复用户放行并在答复末尾顺带提示；发现设计/方案性问题则调用 orchestrator_review_verdict(verdict: "escalate", findings)。',
     ].filter(Boolean)
     if (plan !== '') lines.push(`\n### 原计划\n${plan}`)
     if (report !== '') lines.push(`\n### 执行模型汇报\n${report}`)

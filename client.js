@@ -564,7 +564,7 @@ window.__ModuleLoader__.load({
      */
     const PRESET_DEFS = {
       agile: { maxExecSteps: 15, maxConsecutiveErrorSteps: 3, planNudgeSteps: 6, maxReviewRounds: 1, requireFinalReview: false, verificationGateEnabled: false },
-      balanced: { maxExecSteps: 20, maxConsecutiveErrorSteps: 3, planNudgeSteps: 8, maxReviewRounds: 2, requireFinalReview: false, verificationGateEnabled: true },
+      balanced: { maxExecSteps: 30, maxConsecutiveErrorSteps: 3, planNudgeSteps: 8, maxReviewRounds: 2, requireFinalReview: false, verificationGateEnabled: true },
       strict: { maxExecSteps: 20, maxConsecutiveErrorSteps: 2, planNudgeSteps: 8, maxReviewRounds: 3, requireFinalReview: true, verificationGateEnabled: true },
       autonomous: { maxExecSteps: 40, maxConsecutiveErrorSteps: 4, planNudgeSteps: 12, maxReviewRounds: 3, requireFinalReview: true, verificationGateEnabled: true },
     }
@@ -1381,7 +1381,7 @@ window.__ModuleLoader__.load({
       const projection = typeof props.useProjection === 'function' ? props.useProjection('modelSelection') : undefined
       const wf = typeof props.useProjection === 'function' ? props.useProjection('orchestratorWorkflow') : undefined
       const isRunning = typeof props.useSession === 'function'
-        ? props.useSession((s) => Boolean(s?.running || (Array.isArray(s?.pendingSubmissions) && s.pendingSubmissions.length > 0)))
+        ? props.useSession((s) => Boolean(s?.running))
         : false
       const addressed = typeof props.useSession === 'function' ? props.useSession((s) => s?.subagent !== null) : false
       const listed = typeof props.useSessions === 'function'
@@ -1900,7 +1900,7 @@ window.__ModuleLoader__.load({
               type: 'number',
               min: 5,
               max: 100,
-              value: doc.limits?.maxExecSteps ?? 20,
+              value: doc.limits?.maxExecSteps ?? 30,
               onChange: (e) => { commit({ preset: 'custom', limits: { ...(doc.limits ?? {}), maxExecSteps: Number(e.target.value) } }) },
             })),
             h(Field, { key: 'maxErr', fieldKey: 'maxErr', label: T.limitErrorSteps }, h('input', {

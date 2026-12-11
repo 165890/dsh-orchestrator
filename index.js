@@ -607,10 +607,11 @@ export function apply(ctx, config) {
 
         try {
           for await (const chunk of registry.stream(forwarded)) {
-            if (chunk?.type === 'finish' && chunk?.finish?.kind === 'error'
+            const finishInfo = chunk?.type === 'finish' ? (chunk.reason ?? chunk.finish) : null
+            if (finishInfo?.kind === 'error'
               && !emittedContent && !options.signal?.aborted && idx < candidates.length - 1) {
               const nextCand = candidates[idx + 1]
-              const reason = String(chunk.finish.failure?.message ?? chunk.finish.failure?.code ?? 'stream-error')
+              const reason = String(finishInfo.failure?.message ?? finishInfo.failure?.code ?? 'stream-error')
               lastFallback = {
                 at: Date.now(),
                 role,
@@ -873,7 +874,10 @@ export function apply(ctx, config) {
     'list_agents', 'list_subagent_models', 'session_search', 'session_event_search',
     'session_event_read', 'session_event_trace', 'session_trace', 'lsp',
     'cordis_inspect_list', 'cordis_inspect_query', 'ask_user_question', 'skill',
-    'todo_write', 'orchestrator_exit_plan', 'orchestrator_review_verdict',
+    'todo_write', 'office_render', 'load_workspace_dependencies',
+    'job_list', 'job_output', 'terminal_list', 'terminal_read',
+    'get_goal', 'team_task_list', 'team_task_get', 'schedule_list', 'schedule_view',
+    'orchestrator_exit_plan', 'orchestrator_review_verdict',
     'run_code',
   ])
   const SHELL_TOOLS = new Set(['pwsh', 'powershell', 'bash', 'shell', 'run_command', 'terminal'])
@@ -966,12 +970,15 @@ export function apply(ctx, config) {
       },
       output: {
         schema: { type: 'object', properties: { phase: { type: 'string' } }, required: ['phase'] },
-        render: (output) => [{
-          type: 'text',
-          text: output?.phase === 'review'
-            ? '已交接至独立对抗审查阶段（review），下一步将由审查模型核验改动与证据。'
-            : '已交回规划阶段（plan），下一步将由规划模型复核并调整计划。',
-        }],
+        render: (_args, output) => {
+          const out = output ?? _args
+          return [{
+            type: 'text',
+            text: out?.phase === 'review'
+              ? '已交接至独立对抗审查阶段（review），下一步将由审查模型核验改动与证据。'
+              : '已交回规划阶段（plan），下一步将由规划模型复核并调整计划。',
+          }]
+        },
       },
       execute: async (args, exec) => {
         if (exec.agent === undefined) throw new Error('缺少 Agent 上下文')
@@ -995,7 +1002,7 @@ export function apply(ctx, config) {
 
     scope.effect(() => tools.register({
       name: 'orchestrator_review_verdict',
-      description: 'Orchestrator 独立审查模型专用：审查发现缺陷要求返工（verdict="revise"），或发现方案性问题升级回规划模型（verdict="escalate"）。通过验收请直接答复用户，无需调用本工具。',
+      description: 'Orchestrator 独立审查模型专用：仅在发现真实缺陷/错误要求返工（verdict="revise"）或方案性问题升级规划（verdict="escalate"）时调用。若核心达标、仅剩注释/措辞/格式等轻微非阻塞瑕疵，严禁调用本工具，必须直接文字答复用户放行并在末尾顺带提示。',
       parameters: {
         type: 'object', additionalProperties: false,
         properties: {
@@ -1006,12 +1013,15 @@ export function apply(ctx, config) {
       },
       output: {
         schema: { type: 'object', properties: { phase: { type: 'string' } }, required: ['phase'] },
-        render: (output) => [{
-          type: 'text',
-          text: output?.phase === 'execute'
-            ? '审查未通过：已附带修改意见退回执行阶段（execute）返工。'
-            : '已升级至规划阶段（plan）重新决策。',
-        }],
+        render: (_args, output) => {
+          const out = output ?? _args
+          return [{
+            type: 'text',
+            text: out?.phase === 'execute'
+              ? '审查未通过：已附带修改意见退回执行阶段（execute）返工。'
+              : '已升级至规划阶段（plan）重新决策。',
+          }]
+        },
       },
       execute: async (args, exec) => {
         if (exec.agent === undefined) throw new Error('缺少 Agent 上下文')
@@ -1044,7 +1054,10 @@ export function apply(ctx, config) {
       },
       output: {
         schema: { type: 'object', properties: { ok: { type: 'boolean' }, restoredHash: { type: 'string' } }, required: ['ok', 'restoredHash'] },
-        render: (output) => [{ type: 'text', text: `已将工作区安全回滚至快照 ${output?.restoredHash ?? ''}。` }],
+        render: (_args, output) => {
+          const out = output ?? _args
+          return [{ type: 'text', text: `已将工作区安全回滚至快照 ${out?.restoredHash ?? ''}。` }]
+        },
       },
       execute: async (args, exec) => {
         if (exec.agent === undefined) throw new Error('缺少 Agent 上下文')
