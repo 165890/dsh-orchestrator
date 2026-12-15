@@ -367,6 +367,57 @@ export function apply(ctx, config) {
     return effectiveContext ? { ...base, effectiveContext } : base
   }
 
+  const buildHostCatalog = async () => {
+    const defaultSel = readDefaultSelection()
+    const registry = ctx.get('llm')
+    if (registry === undefined) return { default: defaultSel, groups: [], failures: [] }
+    const providers = registry.listProviders().filter((p) => p?.id && p.id !== PROVIDER_ID)
+    const groups = []
+    const failures = []
+    await Promise.all(providers.map(async (provider) => {
+      try {
+        const rawModels = await registry.listModels(provider.id)
+        const models = await Promise.all(rawModels.map(async (model) => {
+          let resolved
+          if (typeof registry.resolveModelInfo === 'function') {
+            try {
+              resolved = await registry.resolveModelInfo(provider.id, model.id)
+            } catch {
+              resolved = undefined
+            }
+          }
+          const rawEfforts = resolved?.reasoning?.efforts
+          const reasoning = resolved?.reasoning === undefined
+            ? undefined
+            : {
+              efforts: Array.isArray(rawEfforts)
+                ? rawEfforts.map((effort) => ({
+                  id: effort.id,
+                  name: effort.name,
+                  ...(effort.description === undefined ? {} : { description: effort.description }),
+                }))
+                : [],
+              ...(resolved.reasoning.defaultEffort === undefined
+                ? {}
+                : { defaultEffort: resolved.reasoning.defaultEffort }),
+            }
+          return {
+            id: model.id,
+            name: model.name ?? model.id,
+            ...(model.description === undefined ? {} : { description: model.description }),
+            ...(reasoning === undefined ? {} : { reasoning }),
+          }
+        }))
+        if (models.length > 0) {
+          groups.push({ id: provider.id, name: provider.name ?? provider.id, models })
+        }
+      } catch (error) {
+        failures.push({ provider: provider.id, message: String(error?.message ?? error) })
+      }
+    }))
+    return { default: defaultSel, groups, failures }
+  }
+
   const writeAtomic = async (target, content) => {
     await mkdir(dirname(target), { recursive: true })
     const temporary = `${target}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}.tmp`
@@ -448,7 +499,19 @@ export function apply(ctx, config) {
     if (registry?.resolveModelInfo === undefined) {
       return { provider, id: model, name: DISPLAY_NAME }
     }
-    const info = await registry.resolveModelInfo(planner.provider, planner.model)
+    let info
+    for (const cand of [...buildCandidates(state.planner, state.plannerFallbacks), ...buildCandidates(state.executor, state.executorFallbacks)]) {
+      try {
+        const resolved = await registry.resolveModelInfo(cand.provider, cand.model)
+        if (resolved !== undefined && resolved !== null) {
+          info = resolved
+          break
+        }
+      } catch {
+        // Primary planner provider may be disabled/uninstalled; fall through to fallbacks.
+      }
+    }
+    info = info ?? {}
     let mergedContext = info?.context ? { ...info.context } : undefined
     const intersectRouteContext = async (roleRoute) => {
       if (roleRoute === null || mergedContext === undefined) return
@@ -514,20 +577,52 @@ export function apply(ctx, config) {
   }
 
   const THINKING_BLOCK_TYPES = new Set(['reasoning', 'thinking', 'redacted_thinking', 'redacted-thinking'])
-  const sanitizeMessagesForCrossModel = (messages) => {
-    if (!Array.isArray(messages)) return messages
+  const isSameModelMessage = (message, target) => {
+    const source = message?.source
+    if (source === null || typeof source !== 'object') return false
+    const resp = source.replayState?.response
+    if (resp !== null && typeof resp === 'object') {
+      if (typeof resp.provider === 'string' && typeof resp.model === 'string') {
+        return resp.provider === target.provider && resp.model === target.model
+      }
+      if (resp.kind === 'deepseek-messages' && typeof resp.model === 'string') {
+        return resp.model === target.model
+          && (target.provider.toLowerCase().includes('deepseek') || source.provider === target.provider)
+      }
+    }
+    return source.provider === target.provider && source.model === target.model
+  }
+  const adaptMessagesForRoute = (messages, target) => {
+    if (!Array.isArray(messages) || target === null || typeof target !== 'object') return messages
     let changed = false
     const next = messages.map((message) => {
       if (message === null || typeof message !== 'object' || message.role !== 'assistant') return message
-      const hasReplay = message.source !== null && typeof message.source === 'object' && message.source.replayState !== undefined
+      const source = message.source
+      if (isSameModelMessage(message, target)) {
+        if (source !== null && typeof source === 'object'
+          && (source.provider !== target.provider || source.model !== target.model)) {
+          changed = true
+          return {
+            ...message,
+            source: {
+              ...source,
+              kind: source.kind ?? 'model',
+              provider: target.provider,
+              model: target.model,
+            },
+          }
+        }
+        return message
+      }
+      const hasReplay = source !== null && typeof source === 'object' && source.replayState !== undefined
       const blocks = Array.isArray(message.content) ? message.content : null
       const isThinking = (block) => block !== null && typeof block === 'object' && THINKING_BLOCK_TYPES.has(block.type)
       const hasThinking = blocks !== null && blocks.some(isThinking)
       if (!hasReplay && !hasThinking) return message
       changed = true
       const nextSource = hasReplay
-        ? { kind: message.source.kind ?? 'model', provider: message.source.provider, model: message.source.model }
-        : message.source
+        ? { kind: source.kind ?? 'model', provider: source.provider, model: source.model }
+        : source
       let nextContent = message.content
       if (hasThinking) {
         const kept = blocks.filter(block => !isThinking(block))
@@ -554,6 +649,9 @@ export function apply(ctx, config) {
     return out
   }
 
+  const truncatedEmptyBySession = new WeakMap()
+  const truncationRetriesBySession = new WeakMap()
+
   const forwardRequest = (options) => {
     const registry = ctx.get('llm')
     if (registry?.stream === undefined) throw new Error('模型服务不可用')
@@ -561,16 +659,17 @@ export function apply(ctx, config) {
     const child = session !== undefined
       ? session.header?.origin === 'subagent'
       : isDelegatedChild(options.sessionId)
+    const wf = session !== undefined ? workflowOf(session) : initialWorkflow()
     const phase = child
       ? 'execute'
       : (options.purpose !== undefined
         ? 'plan'
-        : (session !== undefined ? workflowOf(session).phase : 'plan'))
+        : wf.phase)
 
     let role = 'planner'
     let primary = state.planner
     let fallbacks = state.plannerFallbacks
-    if (child || phase === 'execute') {
+    if (child || (phase === 'execute' && wf.execTier !== 'strong')) {
       role = 'executor'
       primary = state.executor
       fallbacks = state.executorFallbacks
@@ -587,16 +686,13 @@ export function apply(ctx, config) {
     }
 
     const candidates = buildCandidates(primary, fallbacks)
-    const isMultiBrain = (state.planner !== null && state.executor !== null
-      && (state.planner.provider !== state.executor.provider || state.planner.model !== state.executor.model))
-      || state.reviewer !== null
 
     async function* streamWithFallback() {
       for (let idx = 0; idx < candidates.length; idx += 1) {
         const cand = candidates[idx]
         const forwarded = { ...options, provider: cand.provider, model: cand.model }
-        if (!child && options.purpose === undefined && (isMultiBrain || idx > 0)) {
-          forwarded.messages = sanitizeMessagesForCrossModel(options.messages)
+        if (!child && options.purpose === undefined) {
+          forwarded.messages = adaptMessagesForRoute(options.messages, cand)
         }
         if (typeof session?.id === 'string' && session.id !== '') forwarded.sessionId = session.id
         if (cand.reasoningEffort === undefined) delete forwarded.reasoningEffort
@@ -604,10 +700,43 @@ export function apply(ctx, config) {
 
         let emittedContent = false
         let fellBack = false
+        let seenToolCall = false
+        let seenText = false
+        let reasoningChars = 0
+        let maxOutputTokens = 0
+        let finishKind = ''
 
         try {
           for await (const chunk of registry.stream(forwarded)) {
+            if (chunk?.type === 'tool-call-delta' || (chunk?.type === 'block-start' && chunk?.blockType === 'tool-call')) {
+              seenToolCall = true
+            }
+            if (chunk?.type === 'text-delta' && typeof (chunk.delta ?? chunk.text) === 'string' && String(chunk.delta ?? chunk.text).trim() !== '') {
+              seenText = true
+            }
+            if (chunk?.type === 'reasoning-delta') {
+              reasoningChars += String(chunk.delta ?? chunk.text ?? '').length
+            }
+            const usageOut = Number(chunk?.usage?.outputTokens ?? chunk?.outputTokens ?? 0)
+            if (Number.isFinite(usageOut) && usageOut > maxOutputTokens) maxOutputTokens = usageOut
             const finishInfo = chunk?.type === 'finish' ? (chunk.reason ?? chunk.finish) : null
+            if (finishInfo?.kind === 'error'
+              && finishInfo?.failure?.code === 'INVALID_TOOL_ARGUMENTS'
+              && (maxOutputTokens >= 56000 || reasoningChars >= 120000)
+              && !options.signal?.aborted) {
+              const tokLabel = maxOutputTokens > 0 ? `${maxOutputTokens} tokens` : `约 ${Math.round(reasoningChars / 1000)}K 思考字符`
+              const rewrittenFailure = {
+                ...(finishInfo.failure && typeof finishInfo.failure === 'object' ? finishInfo.failure : {}),
+                code: 'MALFORMED_RESPONSE',
+                message: `[Orchestrator 输出触顶截断保护] 本步输出在工具参数尚未闭合时耗尽单步上限（${tokLabel}），已阻止 DSH 自动重复重试同一超长请求；请发送「继续」，并缩短单步思考与单次写入/补丁体积。`,
+              }
+              const rewrittenReason = { ...finishInfo, failure: rewrittenFailure }
+              yield {
+                ...chunk,
+                ...(chunk.reason !== undefined ? { reason: rewrittenReason } : { finish: rewrittenReason }),
+              }
+              return
+            }
             if (finishInfo?.kind === 'error'
               && !emittedContent && !options.signal?.aborted && idx < candidates.length - 1) {
               const nextCand = candidates[idx + 1]
@@ -623,10 +752,29 @@ export function apply(ctx, config) {
               fellBack = true
               break
             }
+            if (finishInfo?.kind) finishKind = String(finishInfo.kind)
             if (CONTENT_CHUNK_TYPES.has(chunk?.type)) emittedContent = true
             yield chunk
           }
-          if (!fellBack) return
+          if (!fellBack) {
+            if (idx === 0 && finishKind !== 'error' && !options.signal?.aborted
+              && lastFallback !== null && lastFallback.role === role) {
+              lastFallback = null
+            }
+            if (session !== undefined && !child && options.purpose === undefined && !options.signal?.aborted) {
+              if (!seenToolCall && !seenText && (finishKind === 'length' || finishKind === 'max-tokens' || maxOutputTokens >= 56000 || reasoningChars >= 120000)) {
+                truncatedEmptyBySession.set(session, {
+                  at: Date.now(),
+                  outputTokens: maxOutputTokens,
+                  reasoningChars,
+                  finishKind,
+                })
+              } else {
+                truncatedEmptyBySession.delete(session)
+              }
+            }
+            return
+          }
         } catch (error) {
           if (!emittedContent && !options.signal?.aborted && idx < candidates.length - 1) {
             const nextCand = candidates[idx + 1]
@@ -653,7 +801,31 @@ export function apply(ctx, config) {
     providerInfo: (provider) => ({ id: provider, name: DISPLAY_NAME }),
     providerRetryPolicy: () => undefined,
     imageRequestPricing: () => undefined,
-    imageRequestTarget: (provider, model, image) => ({ width: image.width, height: image.height, maxBytes: image.bytes }),
+    imageRequestTarget: (_provider, _model, image) => {
+      const width = Number.isInteger(image?.width) && image.width > 0 ? image.width : 1024
+      const height = Number.isInteger(image?.height) && image.height > 0 ? image.height : 1024
+      const fallbackBytes = Number.isInteger(image?.bytes) && image.bytes > 0 ? image.bytes : 1024 * 1024
+      let delegated
+      const registry = ctx.get('llm')
+      const targetRoute = state.planner ?? state.executor
+      if (targetRoute !== null && typeof registry?.imageRequestTarget === 'function') {
+        try {
+          delegated = registry.imageRequestTarget(targetRoute.provider, targetRoute.model, image)
+        } catch {
+          delegated = undefined
+        }
+      }
+      const outW = Number.isInteger(delegated?.width) && delegated.width > 0 ? delegated.width : width
+      const outH = Number.isInteger(delegated?.height) && delegated.height > 0 ? delegated.height : height
+      const maxImageBytes = Number.isInteger(delegated?.maxImageBytes) && delegated.maxImageBytes > 0
+        ? delegated.maxImageBytes
+        : (Number.isInteger(delegated?.maxBytes) && delegated.maxBytes > 0 ? delegated.maxBytes : fallbackBytes)
+      const rawTarget = Number.isInteger(delegated?.imageTargetBytes) && delegated.imageTargetBytes > 0
+        ? delegated.imageTargetBytes
+        : maxImageBytes
+      const imageTargetBytes = Math.min(rawTarget, maxImageBytes)
+      return { width: outW, height: outH, maxBytes: maxImageBytes, maxImageBytes, imageTargetBytes }
+    },
     listModels: async () => (advertised()
       ? [{
         provider: PROVIDER_ID,
@@ -705,12 +877,14 @@ export function apply(ctx, config) {
   const fallbackEvents = new WeakMap()
   let appendPluginRecordFn
   const pluginRecordReady = (async () => {
-    const candidates = ['@deepseek-ai/dsh-session']
-    if (typeof process.resourcesPath === 'string' && process.resourcesPath !== '') {
-      candidates.push(pathToFileURL(join(process.resourcesPath, 'app.asar', 'dsh', 'node_modules', '@deepseek-ai', 'dsh-session', 'lib', 'index.js')).href)
-    }
-    if (typeof process.execPath === 'string' && process.execPath !== '') {
-      candidates.push(pathToFileURL(join(dirname(process.execPath), 'resources', 'app.asar', 'dsh', 'node_modules', '@deepseek-ai', 'dsh-session', 'lib', 'index.js')).href)
+    const candidates = ['@deepseek-ai/dsh-session-store', '@deepseek-ai/dsh-session']
+    for (const pkg of ['dsh-session-store', 'dsh-session']) {
+      if (typeof process.resourcesPath === 'string' && process.resourcesPath !== '') {
+        candidates.push(pathToFileURL(join(process.resourcesPath, 'app.asar', 'dsh', 'node_modules', '@deepseek-ai', pkg, 'lib', 'index.js')).href)
+      }
+      if (typeof process.execPath === 'string' && process.execPath !== '') {
+        candidates.push(pathToFileURL(join(dirname(process.execPath), 'resources', 'app.asar', 'dsh', 'node_modules', '@deepseek-ai', pkg, 'lib', 'index.js')).href)
+      }
     }
     for (const specifier of candidates) {
       try {
@@ -731,7 +905,15 @@ export function apply(ctx, config) {
     if (projections?.register === undefined) return
     workflowReady = projections.register({
       key: 'orchestratorWorkflow',
-      stateVersion: 9,
+      stateVersion: 12,
+      stateSchema: {
+        parse(value) {
+          if (value === null || typeof value !== 'object' || typeof value.phase !== 'string') {
+            throw new TypeError('invalid orchestratorWorkflow state')
+          }
+          return value
+        },
+      },
       init: () => initialWorkflow(),
       apply: (wf, event) => reduceWorkflow(wf, event, state.limits),
       wire: {
@@ -743,24 +925,27 @@ export function apply(ctx, config) {
           },
         },
         view: (wf) => {
+          const isStrongExec = wf.phase === 'execute' && wf.execTier === 'strong'
           const activeRole = wf.phase === 'execute'
-            ? 'executor'
+            ? (isStrongExec ? 'planner' : 'executor')
             : (wf.phase === 'review' ? (state.reviewer !== null ? 'reviewer' : 'planner') : 'planner')
           const fallbackActive = lastFallback !== null
             && lastFallback.role === activeRole
             && (Date.now() - lastFallback.at < 5 * 60 * 1000)
           const labels = labelsOf()
-          const modelForPhase = (phase) => {
-            if (phase === 'execute') return labels.executor
+          const modelForPhase = (phase, tier) => {
+            if (phase === 'execute') return tier === 'strong' ? labels.planner : labels.executor
             if (phase === 'review') return labels.reviewer || labels.planner
             return labels.planner
           }
           const rawTrace = Array.isArray(wf.trace) ? wf.trace : []
           const traceView = rawTrace.length > 0
-            ? rawTrace.map((item) => ({ ...item, model: modelForPhase(item.phase) }))
+            ? rawTrace.map((item) => ({ ...item, model: modelForPhase(item.phase, item.tier) }))
             : undefined
           return {
             phase: wf.phase,
+            execTier: wf.execTier ?? 'fast',
+            fastStalls: wf.fastStalls ?? 0,
             execSteps: wf.execSteps ?? 0,
             maxExecSteps: state.limits.maxExecSteps,
             planSteps: wf.planSteps ?? 0,
@@ -871,12 +1056,15 @@ export function apply(ctx, config) {
   const planningReadOnly = new Set([
     'read', 'glob', 'grep', 'cache_search', 'read_image', 'web_search', 'web_fetch',
     'advanced_search', 'multi_search', 'research', 'platform_search', 'domain_search',
-    'list_agents', 'list_subagent_models', 'session_search', 'session_event_search',
-    'session_event_read', 'session_event_trace', 'session_trace', 'lsp',
-    'cordis_inspect_list', 'cordis_inspect_query', 'ask_user_question', 'skill',
-    'todo_write', 'office_render', 'load_workspace_dependencies',
-    'job_list', 'job_output', 'terminal_list', 'terminal_read',
+    'list_agents', 'list_subagent_models', 'list_host',
+    'list_mcp_resources', 'list_mcp_resource_templates', 'read_mcp_resource',
+    'session_search', 'session_event_search', 'session_event_read', 'session_event_trace', 'session_trace', 'lsp',
+    'cordis_inspect', 'cordis_inspect_list', 'cordis_inspect_query', 'ask_user_question', 'skill',
+    'todo_write', 'timeline_tree', 'timeline_tasks', 'timeline_pull', 'timeline_read',
+    'document_render', 'office_render', 'load_workspace_dependencies',
+    'job_list', 'job_output', 'terminal_list', 'terminal_read', 'user_terminal_list', 'user_terminal_read',
     'get_goal', 'team_task_list', 'team_task_get', 'schedule_list', 'schedule_view',
+    'cua_get_api_reference',
     'orchestrator_exit_plan', 'orchestrator_review_verdict',
     'run_code',
   ])
@@ -915,27 +1103,37 @@ export function apply(ctx, config) {
 
   ctx.inject(['tools'], (scope) => {
     const tools = scope.get('tools')
-    scope.effect(() => tools.register({
+    const orchestratorToolDefs = [{
       name: 'orchestrator_exit_plan',
       description: 'Orchestrator 规划模型专用：规划完成、需要改文件/构建/测试时，把完整计划交给执行模型实施。纯问答或已完成并验证的事项直接答复，不要调用。',
       parameters: {
         type: 'object', additionalProperties: false,
         properties: {
           plan: { type: 'string', description: '交给执行模型的完整或剩余计划：文件与符号、具体改动、验证命令与预期输出、已知坑，以及 Re-plan if:' },
+          tier: { type: 'string', enum: ['fast', 'strong'], description: '执行档位：fast=高速低价执行模型（常规改动/脚本/测试/整理，默认）；strong=由规划强模型亲自解锁写代码（前端3D/视觉审美/复杂Shader/极难算法或快模型反复卡壳时使用）' },
         },
         required: ['plan'],
       },
       output: {
-        schema: { type: 'object', properties: { phase: { type: 'string' } }, required: ['phase'] },
-        render: () => [{ type: 'text', text: '已交接至执行阶段（execute），下一步将由执行模型按计划实施。' }],
+        schema: { type: 'object', properties: { phase: { type: 'string' }, execTier: { type: 'string' } }, required: ['phase'] },
+        render: (_args, output) => {
+          const out = output ?? _args
+          return [{
+            type: 'text',
+            text: out?.execTier === 'strong'
+              ? '已切入强脑执行阶段（execute · strong），下一步将由规划强模型亲自实施并验证。'
+              : '已交接至执行阶段（execute），下一步将由执行模型按计划实施。',
+          }]
+        },
       },
       execute: async (args, exec) => {
         if (exec.agent === undefined) throw new Error('缺少 Agent 上下文')
         await Promise.all([workflowReady, pluginRecordReady])
         const plan = typeof args?.plan === 'string' ? args.plan.trim() : ''
         if (plan === '') throw new Error('交接执行时必须提供非空的 plan 计划内容')
+        const tier = args?.tier === 'strong' ? 'strong' : 'fast'
         const next = transition(
-          exec.agent, 'plan', { phase: 'execute', plan },
+          exec.agent, 'plan', { phase: 'execute', plan, tier },
           '当前已处于执行阶段或审查阶段，不能调用 orchestrator_exit_plan；如需交回规划或提交审查，请调用 orchestrator_plan_review。',
         )
         let checkpointInfo = null
@@ -950,13 +1148,12 @@ export function apply(ctx, config) {
         }
         return {
           phase: next.phase,
+          execTier: next.execTier ?? tier,
           ...(checkpointInfo === null ? {} : { checkpoint: checkpointInfo.shortHash }),
         }
       },
       presentCall: () => ({ card: 'generic', title: 'Orchestrator · 交接执行', kind: 'other' }),
-    }, { when: orchestratorActive }), 'dsh-orchestrator: exit-plan tool')
-
-    scope.effect(() => tools.register({
+    }, {
       name: 'orchestrator_plan_review',
       description: 'Orchestrator 执行模型专用：遇阻需要重规划时（kind="blocker"），或完成实施与验证请求最终验收时（kind="final-review"）调用。',
       parameters: {
@@ -998,9 +1195,7 @@ export function apply(ctx, config) {
         return { phase: next.phase }
       },
       presentCall: () => ({ card: 'generic', title: 'Orchestrator · 请求复核/验收', kind: 'other' }),
-    }, { when: orchestratorActive }), 'dsh-orchestrator: plan-review tool')
-
-    scope.effect(() => tools.register({
+    }, {
       name: 'orchestrator_review_verdict',
       description: 'Orchestrator 独立审查模型专用：仅在发现真实缺陷/错误要求返工（verdict="revise"）或方案性问题升级规划（verdict="escalate"）时调用。若核心达标、仅剩注释/措辞/格式等轻微非阻塞瑕疵，严禁调用本工具，必须直接文字答复用户放行并在末尾顺带提示。',
       parameters: {
@@ -1008,17 +1203,20 @@ export function apply(ctx, config) {
         properties: {
           verdict: { type: 'string', enum: ['revise', 'escalate'], description: 'revise=退回执行模型返工；escalate=升级回规划模型重规划' },
           findings: { type: 'string', description: '具体的审查发现、问题位置与可执行修改建议' },
+          tier: { type: 'string', enum: ['fast', 'strong'], description: '可选（仅 verdict="revise" 生效）：设为 "strong" 可将复杂视觉/3D几何/疑难缺陷的返工直接升级交由规划强模型亲自修复；省略则保持当前执行档位' },
         },
         required: ['verdict', 'findings'],
       },
       output: {
-        schema: { type: 'object', properties: { phase: { type: 'string' } }, required: ['phase'] },
+        schema: { type: 'object', properties: { phase: { type: 'string' }, execTier: { type: 'string' } }, required: ['phase'] },
         render: (_args, output) => {
           const out = output ?? _args
           return [{
             type: 'text',
             text: out?.phase === 'execute'
-              ? '审查未通过：已附带修改意见退回执行阶段（execute）返工。'
+              ? (out?.execTier === 'strong'
+                ? '审查未通过：已附带修改意见升级交由强脑执行模型（execute · strong）返工。'
+                : '审查未通过：已附带修改意见退回执行阶段（execute）返工。')
               : '已升级至规划阶段（plan）重新决策。',
           }]
         },
@@ -1029,19 +1227,21 @@ export function apply(ctx, config) {
         const verdict = args?.verdict === 'escalate' ? 'escalate' : (args?.verdict === 'revise' ? 'revise' : '')
         const findings = typeof args?.findings === 'string' ? args.findings.trim() : ''
         if (verdict === '' || findings === '') throw new Error('调用 orchestrator_review_verdict 必须提供有效的 verdict 与非空 findings')
+        const tier = args?.tier === 'strong' ? 'strong' : undefined
         const payload = verdict === 'escalate'
           ? { phase: 'plan', trigger: 'review-escalate', reason: '审查模型升级反馈', findings }
-          : { phase: 'execute', findings }
+          : { phase: 'execute', findings, ...(tier === undefined ? {} : { tier }) }
         const next = transition(
           exec.agent, 'review', payload,
           '当前不处于独立审查阶段（review），无法调用 orchestrator_review_verdict。',
         )
-        return { phase: next.phase }
+        return {
+          phase: next.phase,
+          ...(next.phase === 'execute' ? { execTier: next.execTier ?? 'fast' } : {}),
+        }
       },
       presentCall: () => ({ card: 'generic', title: 'Orchestrator · 审查裁决', kind: 'other' }),
-    }, { when: orchestratorActive }), 'dsh-orchestrator: review-verdict tool')
-
-    scope.effect(() => tools.register({
+    }, {
       name: 'orchestrator_rollback_checkpoint',
       description: 'Orchestrator 安全回滚：将工作区已跟踪文件无损恢复到本轮交接执行前自动创建的 Git 安全快照（不修改分支历史）。',
       parameters: {
@@ -1072,7 +1272,28 @@ export function apply(ctx, config) {
         return { ok: true, restoredHash: targetHash.slice(0, 8), cwd: targetCwd }
       },
       presentCall: () => ({ card: 'generic', title: 'Orchestrator · 回滚安全快照', kind: 'other' }),
-    }, { when: orchestratorActive }), 'dsh-orchestrator: rollback-checkpoint tool')
+    }]
+
+    if (typeof tools?.include === 'function') {
+      const byName = new Map(orchestratorToolDefs.map((def) => [def.name, def]))
+      const scopedRegistry = {
+        get(name, agentScope) {
+          const def = byName.get(name)
+          if (def === undefined) return undefined
+          if (agentScope !== undefined && !orchestratorActive({ agent: agentScope })) return undefined
+          return def
+        },
+        getAll(agentScope) {
+          if (agentScope !== undefined && !orchestratorActive({ agent: agentScope })) return []
+          return orchestratorToolDefs
+        },
+      }
+      scope.effect(() => tools.include(scopedRegistry), 'dsh-orchestrator: scoped tools registry')
+    } else if (typeof tools?.register === 'function') {
+      for (const def of orchestratorToolDefs) {
+        scope.effect(() => tools.register(def, { when: orchestratorActive }), `dsh-orchestrator: ${def.name} tool`)
+      }
+    }
 
     if (typeof tools?.guard === 'function') {
       scope.effect(() => tools.guard((exec) => {
@@ -1082,7 +1303,7 @@ export function apply(ctx, config) {
         if (phase === 'review') {
           return { reason: `Orchestrator 独立审查阶段为严格只读模式，禁止修改文件或运行变更命令（${exec.name}，仅允许只读检查或测试复核命令）；请核验后直接答复用户，或调用 orchestrator_review_verdict 退回修改。` }
         }
-        return { reason: `Orchestrator 规划阶段为只读模式，禁止修改文件或运行变更命令（${exec.name}）；如需实施改动或运行构建/测试脚本，请调用 orchestrator_exit_plan 将计划交给执行模型。` }
+        return { reason: `Orchestrator 规划阶段为只读模式，禁止修改文件或运行变更命令（${exec.name}）；若是本机环境/浏览器探测、装包或实施改动，严禁改用 glob 扫描系统目录，请直接调用 orchestrator_exit_plan 进入执行阶段后再执行。` }
       }), 'dsh-orchestrator: read-only planning & review guard')
     }
   })
@@ -1110,6 +1331,7 @@ export function apply(ctx, config) {
 
   // Delivery Verification Gate + Final Review enforcement on turn-stopping.
   const gateRetriesBySession = new WeakMap()
+  const reviewReminderRetriesBySession = new WeakMap()
 
   const steerWithNotice = (agent, summary, text) => {
     const msg = Object.freeze({
@@ -1130,6 +1352,25 @@ export function apply(ctx, config) {
     const session = agent?.session
     if (session === undefined || session.header?.origin === 'subagent') return
     const wf = effectiveWorkflow(agent)
+    const trunc = truncatedEmptyBySession.get(session)
+    if (trunc !== undefined) {
+      truncatedEmptyBySession.delete(session)
+      if ((wf.phase === 'execute' || wf.phase === 'plan') && (Date.now() - trunc.at < 5 * 60 * 1000)) {
+        const prevTrunc = truncationRetriesBySession.get(session)
+        const truncCount = prevTrunc !== undefined && prevTrunc.turn === turn ? prevTrunc.count : 0
+        const maxTruncRetries = 2
+        if (truncCount < maxTruncRetries) {
+          truncationRetriesBySession.set(session, { turn, count: truncCount + 1 })
+          const tokLabel = trunc.outputTokens > 0 ? `${trunc.outputTokens} tokens` : `约 ${Math.round(trunc.reasoningChars / 1000)}K 思考字符`
+          steerWithNotice(
+            agent,
+            '输出触顶截断保护：请缩短思考并分批落盘',
+            `[Orchestrator 输出触顶截断保护 (${truncCount + 1}/${maxTruncRetries})]\n检测到上一步在思考阶段耗尽单次输出上限（${tokLabel}）被截断，未产生任何工具调用或文本输出。请立刻大幅缩短思考（禁止在思考槽中预先默写全量长代码）：如需编写多文件或长代码，本步只写 1–2 个文件并立刻调用 write 落盘（单步总输出控制在 12K tokens 以内），落盘后再继续下一批。`,
+          )
+          return
+        }
+      }
+    }
     if (wf.phase !== 'execute') return
     if (wf.didMutateWorkspace !== true) return
 
@@ -1137,9 +1378,8 @@ export function apply(ctx, config) {
     const maxRetries = gate.maxRetries ?? 2
     const prev = gateRetriesBySession.get(session)
     const count = prev !== undefined && prev.turn === turn ? prev.count : 0
-    if (count >= maxRetries) return
 
-    if (gate.enabled === true) {
+    if (gate.enabled === true && count < maxRetries) {
       if (gate.commands.length > 0) {
         const cwd = ctx.get('workingDirectory')?.get?.(session) ?? session.header?.cwd ?? process.cwd()
         const timeoutMs = (gate.timeoutSec ?? 60) * 1000
@@ -1169,12 +1409,17 @@ export function apply(ctx, config) {
     }
 
     if (state.requireFinalReview === true) {
-      gateRetriesBySession.set(session, { turn, count: count + 1 })
-      steerWithNotice(
-        agent,
-        '需要提交最终验收（orchestrator_plan_review）',
-        `[Orchestrator 最终验收提醒 (${count + 1}/${maxRetries})]\n你已完成工作区修改。请不要直接向用户收尾，请先调用 \`orchestrator_plan_review\`（\`kind: "final-review"\`，写清 \`reason\` 与带真实输出证据的 \`report\`），交由${state.reviewer !== null ? '独立审查模型' : '规划模型'}完成最终把关。`,
-      )
+      const prevRev = reviewReminderRetriesBySession.get(session)
+      const revCount = prevRev !== undefined && prevRev.turn === turn ? prevRev.count : 0
+      const maxRevReminders = 2
+      if (revCount < maxRevReminders) {
+        reviewReminderRetriesBySession.set(session, { turn, count: revCount + 1 })
+        steerWithNotice(
+          agent,
+          '需要提交最终验收（orchestrator_plan_review）',
+          `[Orchestrator 最终验收提醒 (${revCount + 1}/${maxRevReminders})]\n你已完成工作区修改。请不要直接向用户收尾，请先调用 \`orchestrator_plan_review\`（\`kind: "final-review"\`，写清 \`reason\` 与带真实输出证据的 \`report\`），交由${state.reviewer !== null ? '独立审查模型' : '规划模型'}完成最终把关。`,
+        )
+      }
     }
   }), 'dsh-orchestrator: verification gate')
 
@@ -1271,20 +1516,27 @@ export function apply(ctx, config) {
         problems.push('virtual-role')
       }
     }
+    const routeKey = (route) => (route === null || route === undefined ? '' : `${route.provider}\0${route.model}`)
+    const enablingFromOff = rawPatch.enabled === true && state.enabled !== true
     for (const [role, route] of [['planner', next.planner], ['executor', next.executor]]) {
       if (route === null) {
         if (next.enabled) problems.push(`${role}-missing`)
         continue
       }
-      const problem = await routeProblem(route)
-      if (problem !== undefined) problems.push(problem)
+      if (rawPatch[role] !== undefined || enablingFromOff) {
+        const problem = await routeProblem(route)
+        if (problem !== undefined) problems.push(problem)
+      }
     }
-    if (next.reviewer !== null) {
+    if (rawPatch.reviewer !== undefined && next.reviewer !== null) {
       const problem = await routeProblem(next.reviewer)
       if (problem !== undefined) problems.push(problem)
     }
-    for (const list of [next.plannerFallbacks, next.executorFallbacks, next.reviewerFallbacks]) {
-      for (const route of list) {
+    for (const listKey of ['plannerFallbacks', 'executorFallbacks', 'reviewerFallbacks']) {
+      if (rawPatch[listKey] === undefined) continue
+      const prevKeys = new Set((state[listKey] ?? []).map(routeKey))
+      for (const route of next[listKey]) {
+        if (prevKeys.has(routeKey(route))) continue
         const problem = await routeProblem(route)
         if (problem !== undefined) problems.push(problem)
       }
@@ -1336,19 +1588,6 @@ export function apply(ctx, config) {
     }
   }
 
-  let selectionPolicy
-  const selectionPolicyReady = (async () => {
-    try {
-      const { subagentModelSelectionProjectionDefinition } = await import('@deepseek-ai/dsh-tool-subagent/src/model-selection-state.ts')
-      const projections = ctx.get('sessionProjections')
-      if (projections?.register !== undefined) {
-        selectionPolicy = await projections.register(subagentModelSelectionProjectionDefinition)
-      }
-    } catch {
-      // Optional policy projection; fall back to local session authorization.
-    }
-  })()
-
   ctx.effect(() => ctx.on('agent/pre-step', async ({ agent, messages, signal }, next) => {
     await Promise.all([workflowReady, pluginRecordReady])
     if (signal !== null && typeof signal === 'object' && agent?.session !== undefined) {
@@ -1358,8 +1597,8 @@ export function apply(ctx, config) {
     if (agent.session.header?.origin === 'subagent') return next()
     const route = agent.model.current()
     if (route?.provider !== PROVIDER_ID || route?.model !== MODEL_ID) return next()
-    const phase = workflowOf(agent.session).phase
-    if ((phase === 'execute' || phase === 'review')
+    const wf = workflowOf(agent.session)
+    if (((wf.phase === 'execute' && wf.execTier !== 'strong') || wf.phase === 'review')
       && Array.isArray(messages) && messages.some(message => message?.source?.kind === 'user')) {
       commitWorkflow(agent.session, { phase: 'plan', trigger: 'user-message' })
     }
@@ -1393,26 +1632,15 @@ export function apply(ctx, config) {
   ctx.effect(() => ctx.on('session/event', (session, event) => {
     if (event.type !== 'model/selection') return
     if (event.data?.provider !== PROVIDER_ID || event.data?.model !== MODEL_ID) return
-    const selection = { provider: event.data.provider, model: event.data.model }
-    if (selectionPolicy !== undefined) {
-      if (selectionPolicy.stateOf(session) === null) authorizeSession(session, selection)
-      return
-    }
-    void selectionPolicyReady.then(() => {
-      if (selectionPolicy === undefined || selectionPolicy.stateOf(session) === null) {
-        authorizeSession(session, selection)
-      }
-    })
+    authorizeSession(session, { provider: event.data.provider, model: event.data.model })
   }), 'dsh-orchestrator: picker user authorization')
 
-  ctx.effect(() => ctx.on('agent/created', async ({ agent }) => {
-    await selectionPolicyReady
+  ctx.effect(() => ctx.on('agent/created', ({ agent }) => {
     const target = agent?.session
     if (target === undefined) return
     const route = agent?.model?.current?.()
     if (route?.provider !== PROVIDER_ID || route?.model !== MODEL_ID) return
     if (target.header?.origin === 'subagent' || target.firstLiveSeq !== 0) return
-    if (selectionPolicy !== undefined && selectionPolicy.stateOf(target) !== null) return
     authorizeSession(target, route)
   }), 'dsh-orchestrator: default-route authorization')
 
@@ -1440,6 +1668,7 @@ export function apply(ctx, config) {
           }
           const op = typeof body?.op === 'string' ? body.op : 'read'
           if (op === 'read') return reply({ ok: true, value: await snapshotAsync() })
+          if (op === 'catalog') return reply({ ok: true, value: await buildHostCatalog() })
           if (op === 'save') return await saveDocument(body?.patch)
           if (op === 'applyPreset') return await saveDocument({ preset: body?.preset })
           if (op === 'applyPlanner') {

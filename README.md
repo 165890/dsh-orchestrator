@@ -35,6 +35,8 @@ https://github.com/165890/dsh-orchestrator
 | **护栏预设与验证门禁** | 提供 `日常敏捷` / `均衡默认` / `严格验收` / `长程无人值守` 预设；开启 Verification Gate 后，修改文件必须通过测试/检查才允许收尾。 |
 | **自动 Git 安全快照** | 每次从规划交接至执行前自动通过 `git stash create` 创建无侵入快照，支持 `orchestrator_rollback_checkpoint` 一键还原。 |
 | **实时工作指示器与接力轨迹** | 运行时在输入框右侧工具栏实时显示当前工作的阶段与模型（带动画），并在模型菜单下方展示本会话接力轨迹。 |
+| **双档执行与自动升档** | 支持 `tier: "fast" \| "strong"` 按任务难度动态路由（常规编码走快脑、高难视觉/架构由强脑接管，快脑连卡自动升档），独立审查打回同样支持指定强脑返工。 |
+| **原生思维链与容错保护** | 按消息精准保留同模型原生 `reasoning` / `replayState` 缓存回放、跨模型自动安全隔离；内置 65K 输出触顶截断保护、失效提供商防死锁保存与备用链元数据兜底。 |
 
 ---
 
@@ -42,6 +44,7 @@ https://github.com/165890/dsh-orchestrator
 
 - **不修改任何官方文件**：纯外部 Cordis 插件包，配置文件独立保存在 `~/.dsh/dsh-orchestrator.json`，DSH 官方更新不会覆盖或冲突。
 - **不抢占独占 UI 插槽**：不使用独占槽 `conversation.input.model.label`，实时状态仅挂载于多插件共存的 `conversation.input.right` 列表槽与 `conversation.input.model.options` 下拉槽，不会覆盖其他已安装插件的模型徽标。
+- **全面兼容 DSH `0.2.x` 与 `0.3.0+`**：同时适配 `tools.include` 作用域工具注册、`imageRequestTarget`（`maxImageBytes` / `imageTargetBytes`）、`dsh-session-store`、`sessionData` `stateSchema` 与 `remote.models` + Host 目录兜底。
 
 ---
 

@@ -78,7 +78,7 @@ const FS_READ_COMMANDS_RE = /^(?:pwd|get-location|ls|dir|get-childitem|cat|type|
 const SYS_READ_COMMANDS_RE = /^(?:(?:get-process|tasklist|get-ciminstance|get-wmiobject|netstat|get-nettcpconnection|get-service)(?:\s|$)|ipconfig(?:\s+\/all)?$)/i
 const NODE_CHECK_RE = /^node\s+--check\s+\S/
 const TSC_NOEMIT_RE = /^tsc\b.*\s--noemit(?:\s|$)/i
-const VERSION_CHECK_RE = /^(?:(?:node|npm|pnpm|python|python3|git|rustc|cargo)\s+(?:--version|-v|-V)|go\s+version)$/i
+const VERSION_CHECK_RE = /^(?:(?:node|npm|pnpm|python|python3|git|rustc|cargo)\s+(?:--version|-v|-V)|go\s+version|(?:npm|pnpm)\s+config\s+get\s+[A-Za-z0-9._-]+)$/i
 const PIPE_FILTER_RE = /^(?:select-object|select|format-table|ft|format-list|fl|where-object|where|sort-object|sort|measure-object|measure|group-object|group|select-string|findstr|rg|grep|head|tail|wc|uniq|out-string|convertto-json|convertfrom-json|more)(?:\s|$)/i
 
 const SHELL_TOOL_NAMES = new Set(['pwsh', 'powershell', 'bash', 'shell', 'run_command', 'terminal'])
@@ -86,6 +86,7 @@ const FILE_MUTATION_TOOL_NAMES = new Set([
   'write', 'write_file', 'edit', 'edit_file', 'str_replace_editor',
   'apply_patch', 'fs_write', 'create_file', 'delete_file', 'patch',
   'multi_edit', 'replace_file_content', 'multi_replace_file_content',
+  'cua_run_code',
 ])
 
 const VERIFICATION_COMMAND_RE = /^(?:(?:npm|pnpm|yarn|bun)\s+(?:test|run\s+(?:test|build|lint|typecheck|check|verify)(?::\S*)?)|npx\s+(?:tsc|vitest|jest|eslint|biome|playwright)\b|tsc(?:\s|$)|(?:python|python3|py)\s+-m\s+(?:pytest|unittest|py_compile)\b|pytest(?:\s|$)|cargo\s+(?:test|check|clippy|build)(?:\s|$)|go\s+(?:test|vet|build)(?:\s|$)|dotnet\s+(?:test|build)(?:\s|$)|mvn\s+(?:test|compile|verify)(?:\s|$)|gradle\s+(?:test|build|check)(?:\s|$)|(?:jest|vitest|mocha|eslint|biome|ruff|flake8|mypy)(?:\s|$)|node\s+(?:--check|--test)(?:\s|$)|node\s+.*test.*\.(?:m?js|cjs)(?:\s|$))/i
@@ -269,6 +270,8 @@ export function initialWorkflow() {
     trigger: null,
     trace: [],
     phaseStartedAt: 0,
+    execTier: 'fast',
+    fastStalls: 0,
   }
 }
 
@@ -303,11 +306,19 @@ export function reduceWorkflow(state, event, limits = DEFAULT_LIMITS) {
 
   if (event?.type === 'turn/end') {
     if (state.phase === 'idle') return state
+    if (event.data?.reason?.kind === 'error' && state.phase === 'execute') {
+      return {
+        ...state,
+        stepHadError: false,
+        stepHadSuccess: false,
+      }
+    }
     const hadRelay = (state.trace?.length ?? 0) > 0 || state.phase === 'execute' || state.phase === 'review'
     const finalSteps = state.phase === 'execute' ? (state.execSteps ?? 0) : (state.planSteps ?? 0)
     const nextTrace = hadRelay
       ? pushTrace(state.trace, {
         phase: state.phase,
+        ...(state.phase === 'execute' ? { tier: state.execTier ?? 'fast' } : {}),
         action: 'completed',
         steps: finalSteps,
         ...(state.phase === 'review' ? { round: state.reviewRounds ?? 1 } : {}),
@@ -331,10 +342,15 @@ export function reduceWorkflow(state, event, limits = DEFAULT_LIMITS) {
       trigger: null,
       trace: nextTrace,
       phaseStartedAt: 0,
+      execTier: 'fast',
+      fastStalls: 0,
     }
   }
 
   if (event?.type === 'user/message' && event.data?.source?.kind === 'user') {
+    if (state.phase === 'execute' && state.execTier === 'strong') {
+      return state
+    }
     if (state.phase === 'execute' || state.phase === 'review') {
       return {
         ...state,
@@ -344,6 +360,7 @@ export function reduceWorkflow(state, event, limits = DEFAULT_LIMITS) {
         trigger: 'user-message',
         trace: pushTrace(state.trace, {
           phase: state.phase,
+          ...(state.phase === 'execute' ? { tier: state.execTier ?? 'fast' } : {}),
           action: 'user-message',
           steps: state.phase === 'execute' ? (state.execSteps ?? 0) : (state.planSteps ?? 0),
           durationMs: calcDuration(state.phaseStartedAt, evTime),
@@ -391,6 +408,7 @@ export function reduceWorkflow(state, event, limits = DEFAULT_LIMITS) {
         trigger: 'repeated-errors',
         trace: pushTrace(state.trace, {
           phase: 'execute',
+          tier: state.execTier ?? 'fast',
           action: 'repeated-errors',
           steps: nextSteps,
           durationMs: calcDuration(state.phaseStartedAt, evTime),
@@ -399,9 +417,10 @@ export function reduceWorkflow(state, event, limits = DEFAULT_LIMITS) {
         phaseStartedAt: evTime,
         ...RESET_COUNTERS,
         handoffs: state.handoffs + 1,
+        fastStalls: state.execTier === 'strong' ? (state.fastStalls ?? 0) : (state.fastStalls ?? 0) + 1,
       }
     }
-    if (nextSteps >= effectiveLimits.maxExecSteps) {
+    if (state.execTier !== 'strong' && nextSteps >= effectiveLimits.maxExecSteps) {
       return {
         ...state,
         phase: 'plan',
@@ -409,6 +428,7 @@ export function reduceWorkflow(state, event, limits = DEFAULT_LIMITS) {
         trigger: 'scheduled-review',
         trace: pushTrace(state.trace, {
           phase: 'execute',
+          tier: state.execTier ?? 'fast',
           action: 'scheduled-review',
           steps: nextSteps,
           durationMs: calcDuration(state.phaseStartedAt, evTime),
@@ -417,6 +437,7 @@ export function reduceWorkflow(state, event, limits = DEFAULT_LIMITS) {
         phaseStartedAt: evTime,
         ...RESET_COUNTERS,
         handoffs: state.handoffs + 1,
+        fastStalls: state.execTier === 'strong' ? (state.fastStalls ?? 0) : (state.fastStalls ?? 0) + 1,
       }
     }
     return {
@@ -457,16 +478,20 @@ export function reduceWorkflow(state, event, limits = DEFAULT_LIMITS) {
 
   // Planner -> Executor
   if (data.phase === 'execute' && state.phase === 'plan' && typeof data.plan === 'string' && data.plan.trim()) {
+    const autoEscalated = (state.fastStalls ?? 0) >= 2
+    const nextTier = autoEscalated || data.tier === 'strong' ? 'strong' : 'fast'
     return {
       ...state,
       phase: 'execute',
+      execTier: nextTier,
       plan: data.plan.trim(),
       reviewReport: null,
       reviewFindings: null,
       handoffs: state.handoffs + 1,
       trace: pushTrace(state.trace, {
         phase: 'plan',
-        action: 'handoff',
+        action: autoEscalated ? 'escalate-strong' : 'handoff',
+        tier: nextTier,
         steps: (state.planSteps ?? 0) + 1,
         durationMs: calcDuration(state.phaseStartedAt, evTime),
         at: evTime,
@@ -494,6 +519,7 @@ export function reduceWorkflow(state, event, limits = DEFAULT_LIMITS) {
       handoffs: state.handoffs + 1,
       trace: pushTrace(state.trace, {
         phase: 'execute',
+        tier: state.execTier ?? 'fast',
         action: 'submit-review',
         steps: (state.execSteps ?? 0) + 1,
         durationMs: calcDuration(state.phaseStartedAt, evTime),
@@ -530,9 +556,13 @@ export function reduceWorkflow(state, event, limits = DEFAULT_LIMITS) {
         ...RESET_COUNTERS,
       }
     }
+    const nextTier = (state.fastStalls ?? 0) >= 2 || data.tier === 'strong'
+      ? 'strong'
+      : (state.execTier ?? 'fast')
     return {
       ...state,
       phase: 'execute',
+      execTier: nextTier,
       reviewFindings: findings,
       didVerifyAfterLastMutation: false,
       trigger: null,
@@ -540,6 +570,7 @@ export function reduceWorkflow(state, event, limits = DEFAULT_LIMITS) {
       trace: pushTrace(state.trace, {
         phase: 'review',
         action: 'revise',
+        tier: nextTier,
         round: state.reviewRounds ?? 1,
         steps: (state.planSteps ?? 0) + 1,
         durationMs: calcDuration(state.phaseStartedAt, evTime),
@@ -610,6 +641,7 @@ export function reduceWorkflow(state, event, limits = DEFAULT_LIMITS) {
       handoffs: state.handoffs + 1,
       trace: pushTrace(state.trace, {
         phase: 'execute',
+        tier: state.execTier ?? 'fast',
         action: trigger,
         steps: (state.execSteps ?? 0) + 1,
         durationMs: calcDuration(state.phaseStartedAt, evTime),
@@ -633,6 +665,8 @@ export function reduceWorkflow(state, event, limits = DEFAULT_LIMITS) {
       didVerifyAfterLastMutation: false,
       trigger: null,
       cycles: state.cycles + 1,
+      execTier: 'fast',
+      fastStalls: 0,
       ...RESET_COUNTERS,
     }
   }
@@ -646,6 +680,7 @@ export function protocolSectionText() {
     '本会话由多个角色模型接力完成：规划模型（plan 阶段）负责想，执行模型（execute 阶段）负责做；若启用了独立审查模型（review 阶段），则由审查模型做对抗式验收。当前处于哪个阶段、你是谁，以对话末尾最新的 <system-reminder> 里的 `[Orchestrator · …]` 状态为准。',
     '',
     '- 过程简述与最终回复保持与用户一致的语言。',
+    '- 最终答复保持简洁直白：面向用户的最终回复必须干净、直接、说人话，与普通单模型回答一样清爽——只给核心结论、交付物路径/用法与真正影响使用的必要说明；严禁罗列内部编排过程、自检脚本细节、断言条数、截图排查流水账、内部调试变量或无关紧要的审查备注（除非用户主动追问过程与日志）。',
     '',
     '### 规划阶段（plan）',
     '- 只读：可读文件、检索、联网查资料、必要时向用户澄清；不得修改文件，不得运行有副作用的命令。',
@@ -653,21 +688,27 @@ export function protocolSectionText() {
     '- 规划深度与请求匹配：简单、已定论的追问不用再调研，直接答复或直接出计划；当用户未明确篇幅/详略（例如要速背模板还是全量笔记）时，先按精炼实用口径规划或简短向用户确认，避免未确认就启动超长全量提取；只有存在未定论的决策时才做有针对性的只读调查；会破坏现有接口时先查调用方与契约。',
     '- 纯问答、解释、无需改动的审查、或已完成且已验证的事项：直接回答用户，不要交接。',
     '- 需要改文件、构建、测试或跑有副作用的脚本时：调用 orchestrator_exit_plan，plan 中写清要改的文件与符号、具体改动、验证命令与预期输出、已知坑，以及 `Re-plan if:`（出现哪些情况必须交回重新规划）。',
-    '- 看到 `[plan review]` 时：你在复核执行/审查模型的结果。对照原计划与汇报，缺什么就用 orchestrator_exit_plan 下发仅含剩余事项的更新计划；已经完成并验证则直接向用户给出最终答复。复核时不要自己去做执行模型的活。',
+    '- 按任务难度选择执行档位（`tier: "fast" | "strong"`）：常规开发、写测试、脚本与文档整理用 `tier: "fast"`（默认，交由高速低价执行模型）；遇到高难视觉/交互设计、复杂算法架构或快模型反复卡壳的任务，设为 `tier: "strong"` 由规划强模型亲自解锁写权限实施，完成后仍由审查模型把关。',
+    '- 反过度工程：除非用户明确要求零依赖手写底层，否则优先采用成熟稳定的技术路线，避免自设不必要的约束；验证脚本保持精简批量，避免碎片化重复探测。',
+    '- 禁止调研瘫痪：严禁翻阅 `node_modules/` 或第三方库内部源码，也禁止对常见框架/库连续多次 `web_fetch` 查基础 API；凭已有知识直接定方案，最多确认一次本地版本或入口即可进入实施。',
+    '- 极速交接：新建独立项目或明确需要直接动手编码的任务，规划阶段严禁做本机环境探测或用 `glob` 扫描系统目录；第 1 步直接给出核心架构提纲、交付目标与 `Re-plan if:` 后立即调用 orchestrator_exit_plan，把环境确认、装包与编码全部放到执行阶段。',
+    '- 看到 `[plan review]` 时：你在复核执行/审查模型的结果。对照原计划与汇报，缺什么就用 orchestrator_exit_plan 下发仅含剩余事项的更新计划；已经完成并验证则直接向用户给出最终答复。复核时不要自己去做执行模型的活（除非已切入 `tier: "strong"`）。',
     '',
     '### 执行阶段（execute）',
-    '- 按计划实施：搜索、修改文件、构建、测试并验证；不重复已完成的工作。',
+    '- 按计划高质量完整实施：搜索、修改文件、构建、测试并验证，按项目自然边界组织清晰模块；不重复已完成的工作。',
+    '- 充分利用并行工具调用与原生 CUA 分工：单轮合并独立的读文件、检索与无依赖编辑以压缩等待耗时；操作 Windows 桌面应用走原生 cua_run_code（操作前先取新截图并确认窗口聚焦），操作网页/本地前端走内置侧边栏浏览器。',
+    '- 禁止读第三方库源码：严禁钻入 `node_modules/` 通读第三方库源码，遇到库版本差异仅按真实构建或运行报错精准排查。',
+    '- 代码根因优先：遇到界面/渲染/逻辑缺陷（如穿模、浮空、错位或测试失败）时，优先回到坐标、结构、样式或逻辑代码层做一次性根因修复，再运行统一验证确认达标，避免“改几行 → 反复截图/重启试错”的碎片化循环。',
     '- 若系统要求最终验收或启用了验证门禁，请务必在交差前真实运行测试/构建命令并保留输出证据；未开启最终验收时，验证通过即可直接向用户给出最终答复。',
     '- 若执行过程中把工作区改坏且需要无损恢复到交接前状态，可调用 orchestrator_rollback_checkpoint(confirm: true) 一键回滚至自动安全快照。',
     '- 遇到 `Re-plan if:` 列出的情形、验证连续失败、接口或环境与计划假设不符、需要计划外的设计决策时，调用 orchestrator_plan_review，reason 写清阻碍，report 写已完成的事项与证据。',
     '',
     '### 独立对抗审查阶段（review）',
     '- 只读对抗审查：严禁修改文件或运行有副作用的命令；允许运行只读测试/类型/语法核验命令（如 `node --test`、`pytest`、`tsc --noEmit`）独立复核结果。',
-    '- 必须亲自读取相关文件、检查 diff 与测试/构建实际输出，核验边界条件、潜在回归与未被证实的断言。',
-    '- 严格区分阻塞缺陷与非阻塞建议：仅在发现真实代码缺陷、契约/需求违背、回归风险、或未通过/缺少必要验证时才调用 orchestrator_review_verdict（verdict: "revise"）打回返工；若核心达标且仅剩注释措辞、格式润色、推测口径提示等轻微非阻塞瑕疵，严禁调用 orchestrator_review_verdict，必须直接向用户答复放行并在末尾顺带提示。',
-    '- 若全部核心验收通过：直接向用户输出简洁清晰的最终答复与验收结论，无需调用工具。',
-    '- 若发现原计划存在架构/方案缺陷：调用 orchestrator_review_verdict（verdict: "escalate"），升级回规划模型重规划。',
-    '- 交付轨迹提示：若本回合发生过多脑交接，最终向用户交付时可在末尾附 1 行极简接力摘要（例如 `> 编排轨迹：规划 → 执行 → 审查（通过）`）；纯问答未交接时不附带。',
+    '- 必须亲自读取相关文件、检查 diff 与测试/构建实际输出，核验边界条件、潜在回归与未被证实的断言；若涉及 UI/前端/3D 预览截图，必须先用肉眼常识检查画面合理性与视觉观感（有无物体悬空、穿模、错位、畸形或风格严重跑偏），不能只对断言打勾就放行。',
+    '- 严格区分阻塞缺陷与非阻塞瑕疵：仅在发现真实代码缺陷、视觉穿帮/错位、契约/需求违背、回归风险或验证缺失时才调用 orchestrator_review_verdict(verdict: "revise") 打回返工（复杂 3D/视觉/疑难缺陷可加 tier: "strong" 交由强脑返工）；若核心已达标，严禁调用 orchestrator_review_verdict，直接给用户简洁明了的最终答复即可（除非确实影响用户使用，不要把内部核验流水账和吹毛求疵的小备注堆给用户）。',
+    '- 若全部核心验收通过：直接向用户输出简洁自然的最终交付答复（不要写成冗长的 QA 审计报告，直接告诉用户做好的结果、文件位置和怎么用），无需调用工具。',
+    '- 若发现原计划技术路线选错或存在架构/方案缺陷导致成品极差：调用 orchestrator_review_verdict（verdict: "escalate"），升级回规划模型推翻重规划。',
   ].join('\n')
 }
 
@@ -681,17 +722,21 @@ export function phaseContextText(wf, planner, executor, options = {}) {
   const plan = clip(wf.plan, MAX_PLAN_CHARS)
 
   if (wf.phase === 'execute') {
+    const isStrong = wf.execTier === 'strong'
+    const activeExec = isStrong ? planner : executor
+    const modeTag = isStrong ? 'Execute Mode (Strong)' : 'Execute Mode'
     const gateNote = verificationGateEnabled
       ? '（系统已开启交付验证门禁：改过代码后必须有真实测试/编译通过记录才能结束回合。）'
       : ''
+    const speedNote = '（严禁钻入 node_modules 读第三方库源码；遇到缺陷优先从代码根因批量修复后再统一验证，避免碎片化反复试错。）'
     const reviewTarget = reviewer !== '' ? `独立审查模型 ${reviewer}` : `规划模型 ${planner}`
     const instruction = requireFinalReview
-      ? `[Orchestrator · Execute Mode] 你是执行模型 ${executor}。按下面的计划实施并验证${gateNote}；完成全部计划步骤并通过验证后，不要直接向用户收尾，请调用 orchestrator_plan_review（kind 设为 "final-review"，reason 写明“实施与验证完成，请求最终验收”，report 写清改动清单与验证输出）交由${reviewTarget}把关；遇到 Re-plan if 情形、反复失败或计划外决策时调用 orchestrator_plan_review（kind 设为 "blocker"）。`
-      : `[Orchestrator · Execute Mode] 你是执行模型 ${executor}。按下面的计划实施并验证${gateNote}；验证通过后直接答复用户；遇到 Re-plan if 情形、反复失败或需要计划外决策时调用 orchestrator_plan_review。`
+      ? `[Orchestrator · ${modeTag}] 你是${isStrong ? '强脑执行模型（由规划模型亲自解锁写权限）' : '执行模型'} ${activeExec}。按下面的计划实施并验证${gateNote}${speedNote}；完成全部计划步骤并通过验证后，不要直接向用户收尾，请调用 orchestrator_plan_review（kind 设为 "final-review"，reason 写明“实施与验证完成，请求最终验收”，report 写清改动清单与验证输出）交由${reviewTarget}把关；遇到 Re-plan if 情形、反复失败或计划外决策时调用 orchestrator_plan_review（kind 设为 "blocker"）。`
+      : `[Orchestrator · ${modeTag}] 你是${isStrong ? '强脑执行模型（由规划模型亲自解锁写权限）' : '执行模型'} ${activeExec}。按下面的计划实施并验证${gateNote}${speedNote}；验证通过后直接答复用户；遇到 Re-plan if 情形、反复失败或需要计划外决策时调用 orchestrator_plan_review。`
     const findings = clip(wf.reviewFindings, MAX_REPORT_CHARS)
     return [
       instruction,
-      findings === '' ? '' : `\n### 独立审查模型退回意见（必须逐条修复并重新验证）\n${findings}`,
+      findings === '' ? '' : `\n### 独立审查模型退回意见（请针对以下问题从代码根因逐条修复并统一复验后交审）\n${findings}`,
       plan === '' ? '' : `\n### 当前计划\n${plan}`,
     ].join('')
   }
@@ -707,7 +752,7 @@ export function phaseContextText(wf, planner, executor, options = {}) {
     const lines = [
       `[Orchestrator · Adversarial Review Mode] 你是独立对抗审查模型 ${activeReviewer}（第 ${round}/${limits.maxReviewRounds} 轮）。本阶段严格只读，你的职责是找茬与核验（可运行只读测试/检查命令），而不是替执行模型干活。`,
       reason === '' ? '' : `交审说明：${reason}`,
-      '请先只读核对改动文件与测试/编译证据：仅因真实缺陷、契约违背或验证缺失而调用 orchestrator_review_verdict(verdict: "revise", findings)；仅存在轻微瑕疵时严禁调用 orchestrator_review_verdict，请直接回复用户放行并在答复末尾顺带提示；发现设计/方案性问题则调用 orchestrator_review_verdict(verdict: "escalate", findings)。',
+      '请先只读核对改动文件与测试/编译证据（如含界面/3D 截图，请先核查有无悬空、穿模、错位或风格跑偏）：仅因真实缺陷、视觉穿帮、契约违背或验证缺失而调用 orchestrator_review_verdict(verdict: "revise", findings)（复杂视觉/结构缺陷可附加 tier: "strong" 交由强脑返工）；若核心已达标，严禁调用 orchestrator_review_verdict，直接用简洁自然的语言交付结果与用法（不要把内部核验细节和无关紧要的审查流水账堆给用户）；发现设计/路线性错误则调用 orchestrator_review_verdict(verdict: "escalate", findings)。',
     ].filter(Boolean)
     if (plan !== '') lines.push(`\n### 原计划\n${plan}`)
     if (report !== '') lines.push(`\n### 执行模型汇报\n${report}`)
@@ -741,6 +786,12 @@ export function phaseContextText(wf, planner, executor, options = {}) {
     lines.push('[plan review] 请复核当前进度。')
   }
   lines.push(`你是规划模型 ${planner}。本阶段只读：对照计划与证据复核；缺项用 orchestrator_exit_plan 下发剩余计划，已完成并验证则直接答复用户。`)
+  if ((wf.fastStalls ?? 0) >= 2) {
+    lines.push(`[自动升档熔断] 快执行模型本回合已连续卡壳 ${wf.fastStalls} 次；下一次调用 orchestrator_exit_plan 将自动升档为强脑接管（tier="strong"），由你亲自解锁写代码收尾，无需再反复扔回快模型。`)
+  }
+  if ((wf.handoffs ?? 0) >= 3) {
+    lines.push(`[耗时收敛提醒] 本回合已交接 ${wf.handoffs} 次，请直接收敛核心目标并精简计划，禁止再重写冗长规格书或反复打磨次要细节。`)
+  }
   if (plan !== '') lines.push(`\n### 原计划\n${plan}`)
   if (report !== '') {
     const reportTitle = (trigger === 'review-escalate' || trigger === 'review-limit') ? '### 审查模型意见' : '### 执行模型汇报'

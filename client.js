@@ -27,6 +27,8 @@ window.__ModuleLoader__.load({
 
     /** Plugin context, captured by `apply` so helpers can reach Client services. */
     let pluginContext
+    let modelsRemote
+    let sessionRemote
 
     // ------------------------------------------------------------------ copy
 
@@ -116,6 +118,7 @@ window.__ModuleLoader__.load({
         menuSearchClear: '清除搜索',
         phasePlan: '规划',
         phaseExec: '执行',
+        phaseExecStrong: '执行(强脑)',
         phaseReview: '复核',
         phaseAdvReview: '审查',
         finalReviewTitle: '执行完成后由规划模型最终把关',
@@ -168,6 +171,7 @@ window.__ModuleLoader__.load({
         traceSteps: (n) => `${n}步`,
         traceRound: (n) => `第${n}轮`,
         traceActHandoff: '交接执行',
+        traceActEscalateStrong: '升档强脑',
         traceActSubmitReview: '提交审查',
         traceActRevise: '打回返工',
         traceActEscalate: '升级规划',
@@ -178,6 +182,7 @@ window.__ModuleLoader__.load({
         traceActUserMsg: '用户插话',
         traceActCompleted: '本轮完成',
         liveWorkingAria: (phase, model) => `当前运行中：${phase} · ${model}`,
+        routeUnavailable: (provider, model) => `当前已保存的模型（${provider} / ${model}）暂不可用或对应插件未启用，请重新选择提供商与模型。`,
       },
       en: {
         navLabel: 'Orchestrator',
@@ -248,6 +253,7 @@ window.__ModuleLoader__.load({
         menuSearchClear: 'Clear search',
         phasePlan: 'Plan',
         phaseExec: 'Exec',
+        phaseExecStrong: 'Exec (Strong)',
         phaseReview: 'Review',
         phaseAdvReview: 'Audit',
         finalReviewTitle: 'Require final review after execution',
@@ -300,6 +306,7 @@ window.__ModuleLoader__.load({
         traceSteps: (n) => `${n}s`,
         traceRound: (n) => `R${n}`,
         traceActHandoff: 'Handoff',
+        traceActEscalateStrong: 'Strong exec',
         traceActSubmitReview: 'To review',
         traceActRevise: 'Revise',
         traceActEscalate: 'Escalate',
@@ -310,6 +317,7 @@ window.__ModuleLoader__.load({
         traceActUserMsg: 'User steer',
         traceActCompleted: 'Done',
         liveWorkingAria: (phase, model) => `Running: ${phase} · ${model}`,
+        routeUnavailable: (provider, model) => `Saved route (${provider} / ${model}) is currently unavailable or its provider plugin is disabled. Please choose another model.`,
       },
     }
 
@@ -443,10 +451,32 @@ window.__ModuleLoader__.load({
       if (catalogCache.pending !== undefined) return catalogCache.pending
       catalogCache.pending = (async () => {
         try {
-          const response = await pluginContext.remote.session.modelCatalog()
-          if (response?.ok !== true) throw new Error(text.catalogFailed)
-          catalogCache = { at: Date.now(), value: response.value, pending: undefined }
-          return response.value
+          const modelsSvc = modelsRemote ?? pluginContext?.remote?.models
+          const sessionSvc = sessionRemote ?? pluginContext?.remote?.session
+          let value
+          if (typeof modelsSvc?.catalog === 'function') {
+            try {
+              const res = await modelsSvc.catalog()
+              if (res?.ok === true && Array.isArray(res.value?.groups) && res.value.groups.length > 0) value = res.value
+            } catch {
+              // Fall through to session.modelCatalog / host catalog.
+            }
+          }
+          if (value === undefined && typeof sessionSvc?.modelCatalog === 'function') {
+            try {
+              const res = await sessionSvc.modelCatalog()
+              if (res?.ok === true && Array.isArray(res.value?.groups) && res.value.groups.length > 0) value = res.value
+            } catch {
+              // Fall through to host catalog.
+            }
+          }
+          if (value === undefined) {
+            const hostValue = await postState({ op: 'catalog' })
+            if (Array.isArray(hostValue?.groups)) value = hostValue
+          }
+          if (value === undefined) throw new Error(text.catalogFailed)
+          catalogCache = { at: Date.now(), value, pending: undefined }
+          return value
         } finally {
           catalogCache.pending = undefined
         }
@@ -726,6 +756,7 @@ window.__ModuleLoader__.load({
         ? undefined
         : group.models.find((entry) => entry.id === route.model)
       const efforts = model?.reasoning?.efforts ?? []
+      const routeMissing = catalog !== null && route !== null && route !== undefined && (group === undefined || model === undefined)
 
       const pickProvider = (providerId) => {
         const next = groups.find((entry) => entry.id === providerId)
@@ -809,6 +840,14 @@ window.__ModuleLoader__.load({
               onChange: pickEffort,
             })),
         ]),
+        routeMissing
+          ? h('p', {
+            className: 'orc-hint',
+            key: 'missing-route',
+            role: 'alert',
+            style: { color: 'var(--dsw-alias-state-error-primary)' },
+          }, T.routeUnavailable(route.provider, route.name ?? route.model))
+          : null,
         footer === undefined ? null : h('div', { className: 'orc-role-foot', key: 'foot' }, footer),
       ])
     }
@@ -941,15 +980,18 @@ window.__ModuleLoader__.load({
       return rem === 0 ? `${min}m` : `${min}m${rem}s`
     }
 
-    function tracePhaseLabel(phase, T) {
-      if (phase === 'execute') return T.phaseExec
-      if (phase === 'review') return T.phaseAdvReview
-      return T.phasePlan
+    function tracePhaseLabel(phase, tier, T) {
+      const locale = T ?? (typeof tier === 'object' && tier !== null ? tier : text)
+      const tierVal = typeof tier === 'string' ? tier : undefined
+      if (phase === 'execute') return tierVal === 'strong' ? locale.phaseExecStrong : locale.phaseExec
+      if (phase === 'review') return locale.phaseAdvReview
+      return locale.phasePlan
     }
 
     function traceActionLabel(action, T) {
       switch (action) {
         case 'handoff': return T.traceActHandoff
+        case 'escalate-strong': return T.traceActEscalateStrong
         case 'submit-review': return T.traceActSubmitReview
         case 'revise': return T.traceActRevise
         case 'escalate': return T.traceActEscalate
@@ -1057,9 +1099,13 @@ window.__ModuleLoader__.load({
 
       const traceEntries = Array.isArray(wf?.trace) ? [...wf.trace] : []
       if (wf?.phase === 'execute' || wf?.phase === 'review') {
-        const activeRoute = wf.phase === 'execute' ? doc.executor : (doc.reviewer ?? doc.planner)
+        const isStrongExec = wf.phase === 'execute' && wf.execTier === 'strong'
+        const activeRoute = wf.phase === 'execute'
+          ? (isStrongExec ? doc.planner : doc.executor)
+          : (doc.reviewer ?? doc.planner)
         traceEntries.push({
           phase: wf.phase,
+          ...(wf.phase === 'execute' ? { tier: wf.execTier ?? 'fast' } : {}),
           action: '__active__',
           model: routeLabel(activeRoute, catalog),
           steps: wf.phase === 'execute' ? (wf.execSteps ?? 0) : (wf.planSteps ?? 0),
@@ -1089,7 +1135,7 @@ window.__ModuleLoader__.load({
                 key: `tr-${idx}`,
                 ...(item.detail ? { title: item.detail } : {}),
               }, [
-                h('span', { className: 'orc-trace-badge', 'data-phase': item.phase, key: 'b' }, tracePhaseLabel(item.phase, T)),
+                h('span', { className: 'orc-trace-badge', 'data-phase': item.phase, key: 'b' }, tracePhaseLabel(item.phase, item.tier, T)),
                 h('span', { className: 'orc-trace-model', key: 'm' }, item.model || ''),
                 h('span', { className: 'orc-trace-meta', key: 'meta' }, metaParts.join(' · ')),
               ])
@@ -1194,6 +1240,7 @@ window.__ModuleLoader__.load({
       const group = groups.find((entry) => entry.id === route?.provider)
       const model = group?.models?.find((entry) => entry.id === route?.model)
       const efforts = model?.reasoning?.efforts ?? []
+      const routeMissing = catalog !== null && route !== null && route !== undefined && (group === undefined || model === undefined)
       const total = groups.reduce((sum, entry) => sum + entry.models.length, 0)
       const showSearch = total > 4
       const needle = showSearch ? query.trim().toLowerCase() : ''
@@ -1408,9 +1455,13 @@ window.__ModuleLoader__.load({
       let phaseLabel = T.phasePlan
       let activeRoute = doc.planner
       if (wf?.phase === 'execute') {
+        const isStrong = wf.execTier === 'strong'
+        const baseExec = isStrong ? T.phaseExecStrong : T.phaseExec
         tone = 'execute'
-        phaseLabel = wf.execSteps > 0 && wf.maxExecSteps > 0 ? `${T.phaseExec} ${wf.execSteps}/${wf.maxExecSteps}` : T.phaseExec
-        activeRoute = doc.executor
+        phaseLabel = isStrong
+          ? (wf.execSteps > 0 ? `${baseExec} · ${T.traceSteps(wf.execSteps)}` : baseExec)
+          : (wf.execSteps > 0 && wf.maxExecSteps > 0 ? `${baseExec} ${wf.execSteps}/${wf.maxExecSteps}` : baseExec)
+        activeRoute = isStrong ? doc.planner : doc.executor
       } else if (wf?.phase === 'review') {
         tone = 'review'
         phaseLabel = wf.reviewRounds > 0 && wf.maxReviewRounds > 0 ? `${T.phaseAdvReview} ${wf.reviewRounds}/${wf.maxReviewRounds}` : T.phaseAdvReview
@@ -1428,7 +1479,7 @@ window.__ModuleLoader__.load({
 
       const tipParts = [`${phaseDisplay} · ${fullModelName}`]
       if (Array.isArray(wf?.trace) && wf.trace.length > 0) {
-        const summary = wf.trace.slice(-4).map((item) => `${tracePhaseLabel(item.phase, T)}(${shortModelName(item.model || '')})`).join(' → ')
+        const summary = wf.trace.slice(-4).map((item) => `${tracePhaseLabel(item.phase, item.tier, T)}(${shortModelName(item.model || '')})`).join(' → ')
         tipParts.push(`${T.traceTitle}: ${summary}`)
       }
 
@@ -2181,7 +2232,7 @@ span:has(> [data-provider-id="orchestrator"]) + span[class*="triggerEffort"]{dis
     // ----------------------------------------------------------------- mount
 
     return {
-      inject: ['slots', 'remote', 'remote.session'],
+      inject: ['slots', 'remote'],
       apply(ctx) {
         pluginContext = ctx
 
@@ -2204,10 +2255,28 @@ span:has(> [data-provider-id="orchestrator"]) + span[class*="triggerEffort"]{dis
           return () => { if (observer !== undefined) observer.disconnect() }
         }, 'dsh-orchestrator: locale follow')
 
-        ctx.effect(
-          () => ctx.remote.$on('llm/adapters-updated', invalidateCatalog),
-          'dsh-orchestrator: catalog invalidations',
-        )
+        if (typeof ctx.remote?.$on === 'function') {
+          ctx.effect(() => {
+            const offAdapters = ctx.remote.$on('llm/adapters-updated', invalidateCatalog)
+            const offModels = ctx.remote.$on('llm/models-updated', invalidateCatalog)
+            const offSettings = ctx.remote.$on('settings/document-updated', invalidateCatalog)
+            return () => {
+              offAdapters?.()
+              offModels?.()
+              offSettings?.()
+            }
+          }, 'dsh-orchestrator: catalog invalidations')
+        }
+        if (typeof ctx.inject === 'function') {
+          ctx.inject(['remote.models'], (scope) => {
+            modelsRemote = scope?.remote?.models ?? scope?.get?.('remote.models')
+            invalidateCatalog()
+          })
+          ctx.inject(['remote.session'], (scope) => {
+            sessionRemote = scope?.remote?.session ?? scope?.get?.('remote.session')
+            invalidateCatalog()
+          })
+        }
 
         ctx.slots.inject('settings.section', () => ctx.slots.register({
           name: 'settings.section',
