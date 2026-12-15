@@ -21,6 +21,7 @@ import {
   DEFAULT_LIMITS,
   GUARDRAIL_PRESETS,
   initialWorkflow,
+  isCodeMutationToolCall,
   isMutationToolCall,
   isReadOnlyShellCommand,
   isVerificationShellCommand,
@@ -28,6 +29,7 @@ import {
   phaseContextText,
   protocolSectionText,
   reduceWorkflow,
+  shouldEnforceFinalReview,
   WORKFLOW_EVENT_TYPE,
 } from './workflow.js'
 
@@ -272,7 +274,9 @@ export function apply(ctx, config) {
   let lastFallback = null
   let lastCheckpoint = null
 
-  const statePath = () => join(homeDirectory(), STATE_FILE)
+  const statePath = () => (typeof process.env.DSH_ORCHESTRATOR_STATE_FILE === 'string' && process.env.DSH_ORCHESTRATOR_STATE_FILE.trim() !== ''
+    ? process.env.DSH_ORCHESTRATOR_STATE_FILE.trim()
+    : join(homeDirectory(), STATE_FILE))
 
   const readDefaultSelection = () => {
     const model = ctx.get('agentDefaultModel')
@@ -905,7 +909,7 @@ export function apply(ctx, config) {
     if (projections?.register === undefined) return
     workflowReady = projections.register({
       key: 'orchestratorWorkflow',
-      stateVersion: 12,
+      stateVersion: 13,
       stateSchema: {
         parse(value) {
           if (value === null || typeof value !== 'object' || typeof value.phase !== 'string') {
@@ -1109,20 +1113,25 @@ export function apply(ctx, config) {
       parameters: {
         type: 'object', additionalProperties: false,
         properties: {
-          plan: { type: 'string', description: '交给执行模型的完整或剩余计划：文件与符号、具体改动、验证命令与预期输出、已知坑，以及 Re-plan if:' },
+          plan: { type: 'string', description: '交给执行模型的计划：微改动用 1–3 句极简说明即可；中大型任务写清文件与符号、具体改动、验证命令与预期输出、已知坑及 Re-plan if:' },
           tier: { type: 'string', enum: ['fast', 'strong'], description: '执行档位：fast=高速低价执行模型（常规改动/脚本/测试/整理，默认）；strong=由规划强模型亲自解锁写代码（前端3D/视觉审美/复杂Shader/极难算法或快模型反复卡壳时使用）' },
+          review: { type: 'string', enum: ['auto', 'skip', 'require'], description: '验收策略（默认 auto）：简单单文件小修/简短脚本/纯文档改写设为 skip 跳过最终审查直接交付；多文件开发、核心逻辑或高风险改动设为 require 或保持 auto（严格预设下始终验收）' },
         },
         required: ['plan'],
       },
       output: {
-        schema: { type: 'object', properties: { phase: { type: 'string' }, execTier: { type: 'string' } }, required: ['phase'] },
+        schema: { type: 'object', properties: { phase: { type: 'string' }, execTier: { type: 'string' }, reviewPolicy: { type: 'string' } }, required: ['phase'] },
         render: (_args, output) => {
           const out = output ?? _args
+          const base = out?.execTier === 'strong'
+            ? '已切入强脑执行阶段（execute · strong），下一步将由规划强模型亲自实施并验证。'
+            : '已交接至执行阶段（execute），下一步将由执行模型按计划实施。'
+          const skipHint = out?.reviewPolicy === 'skip' && state.preset !== 'strict'
+            ? '（轻量任务：验证通过后直接交付，跳过最终审查）'
+            : ''
           return [{
             type: 'text',
-            text: out?.execTier === 'strong'
-              ? '已切入强脑执行阶段（execute · strong），下一步将由规划强模型亲自实施并验证。'
-              : '已交接至执行阶段（execute），下一步将由执行模型按计划实施。',
+            text: `${base}${skipHint}`,
           }]
         },
       },
@@ -1132,8 +1141,9 @@ export function apply(ctx, config) {
         const plan = typeof args?.plan === 'string' ? args.plan.trim() : ''
         if (plan === '') throw new Error('交接执行时必须提供非空的 plan 计划内容')
         const tier = args?.tier === 'strong' ? 'strong' : 'fast'
+        const review = args?.review === 'skip' || args?.review === 'require' ? args.review : 'auto'
         const next = transition(
-          exec.agent, 'plan', { phase: 'execute', plan, tier },
+          exec.agent, 'plan', { phase: 'execute', plan, tier, review },
           '当前已处于执行阶段或审查阶段，不能调用 orchestrator_exit_plan；如需交回规划或提交审查，请调用 orchestrator_plan_review。',
         )
         let checkpointInfo = null
@@ -1149,6 +1159,7 @@ export function apply(ctx, config) {
         return {
           phase: next.phase,
           execTier: next.execTier ?? tier,
+          reviewPolicy: next.reviewPolicy ?? review,
           ...(checkpointInfo === null ? {} : { checkpoint: checkpointInfo.shortHash }),
         }
       },
@@ -1317,8 +1328,9 @@ export function apply(ctx, config) {
     if (wf.phase !== 'execute') return
     if (result?.isError === true) return
     if (isMutationToolCall(exec.name, exec.arguments)) {
-      if (!wf.didMutateWorkspace || wf.didVerifyAfterLastMutation) {
-        commitWorkflow(session, { phase: 'activity', mutated: true })
+      const codeMutation = isCodeMutationToolCall(exec.name, exec.arguments)
+      if (!wf.didMutateWorkspace || (codeMutation && (!wf.didMutateCode || wf.didVerifyAfterLastMutation))) {
+        commitWorkflow(session, { phase: 'activity', mutated: true, codeMutation })
       }
       return
     }
@@ -1379,7 +1391,7 @@ export function apply(ctx, config) {
     const prev = gateRetriesBySession.get(session)
     const count = prev !== undefined && prev.turn === turn ? prev.count : 0
 
-    if (gate.enabled === true && count < maxRetries) {
+    if (gate.enabled === true && wf.didMutateCode === true && count < maxRetries) {
       if (gate.commands.length > 0) {
         const cwd = ctx.get('workingDirectory')?.get?.(session) ?? session.header?.cwd ?? process.cwd()
         const timeoutMs = (gate.timeoutSec ?? 60) * 1000
@@ -1408,7 +1420,7 @@ export function apply(ctx, config) {
       }
     }
 
-    if (state.requireFinalReview === true) {
+    if (shouldEnforceFinalReview(wf, { requireFinalReview: state.requireFinalReview === true, preset: state.preset })) {
       const prevRev = reviewReminderRetriesBySession.get(session)
       const revCount = prevRev !== undefined && prevRev.turn === turn ? prevRev.count : 0
       const maxRevReminders = 2
@@ -1443,6 +1455,7 @@ export function apply(ctx, config) {
             state.executor?.name ?? state.executor?.model ?? '',
             {
               requireFinalReview: state.requireFinalReview === true,
+              preset: state.preset,
               reviewer: state.reviewer?.name ?? state.reviewer?.model ?? '',
               limits: state.limits,
               verificationGateEnabled: state.verificationGate.enabled === true,

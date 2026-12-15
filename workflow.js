@@ -4,6 +4,7 @@ export const MAX_EXEC_STEPS = 30
 export const MAX_CONSECUTIVE_ERROR_STEPS = 3
 export const PLAN_NUDGE_STEPS = 8
 export const MAX_REVIEW_ROUNDS = 2
+export const STRONG_EXEC_NUDGE_STEPS = 45
 
 export const DEFAULT_LIMITS = Object.freeze({
   maxExecSteps: MAX_EXEC_STEPS,
@@ -214,6 +215,68 @@ export function isVerificationToolCall(name, args) {
   return isVerificationShellCommand(extractCommandText(args))
 }
 
+const DOC_ONLY_EXT_RE = /\.(?:md|markdown|mdx|txt|rst|adoc|org|csv|tsv|log)$/i
+const PATH_ARG_KEYS = ['path', 'file_path', 'filePath', 'target_file', 'TargetFile', 'filename', 'file']
+const PATCH_ARG_KEYS = ['patch', 'input', 'diff']
+
+function extractMutationPaths(name, args) {
+  let parsed = args
+  if (typeof parsed === 'string') {
+    try {
+      parsed = JSON.parse(parsed)
+    } catch {
+      return []
+    }
+  }
+  if (parsed === null || typeof parsed !== 'object') return []
+  const seen = new Set()
+  const addPath = (raw) => {
+    if (typeof raw !== 'string') return
+    const cleaned = raw.trim().replace(/^['"]|['"]$/g, '')
+    if (cleaned === '' || cleaned === '/dev/null') return
+    seen.add(cleaned)
+  }
+  for (const key of PATH_ARG_KEYS) {
+    addPath(parsed[key])
+  }
+  for (const key of PATCH_ARG_KEYS) {
+    const body = parsed[key]
+    if (typeof body !== 'string' || body === '') continue
+    for (const m of body.matchAll(/^\*\*\* (?:Add|Update|Delete) File:\s*(.+)$/gm)) {
+      addPath(m[1])
+    }
+    for (const m of body.matchAll(/^\+\+\+\s+(?:b\/)?([^\t\r\n]+)/gm)) {
+      addPath(m[1])
+    }
+  }
+  return [...seen]
+}
+
+export function isCodeMutationToolCall(name, args) {
+  if (!isMutationToolCall(name, args)) return false
+  if (FILE_MUTATION_TOOL_NAMES.has(name)) {
+    const paths = extractMutationPaths(name, args)
+    if (paths.length > 0 && paths.every((p) => DOC_ONLY_EXT_RE.test(p.trim()))) {
+      return false
+    }
+    return true
+  }
+  return true
+}
+
+export function isFinalReviewActiveForPlan(wf, options = {}) {
+  if (options?.requireFinalReview !== true) return false
+  if (options?.preset === 'strict') return true
+  if (wf?.reviewPolicy === 'skip') return false
+  return true
+}
+
+export function shouldEnforceFinalReview(wf, options = {}) {
+  if (!isFinalReviewActiveForPlan(wf, options)) return false
+  if (options?.preset !== 'strict' && wf?.reviewPolicy !== 'require' && wf?.didMutateCode !== true) return false
+  return true
+}
+
 function clip(text, limit) {
   if (typeof text !== 'string') return ''
   const trimmed = text.trim()
@@ -257,7 +320,9 @@ export function initialWorkflow() {
     reviewRounds: 0,
     reviewFindings: null,
     didMutateWorkspace: false,
+    didMutateCode: false,
     didVerifyAfterLastMutation: false,
+    reviewPolicy: 'auto',
     lastCheckpoint: null,
     pendingToolNames: {},
     cycles: 0,
@@ -334,7 +399,9 @@ export function reduceWorkflow(state, event, limits = DEFAULT_LIMITS) {
       reviewRounds: 0,
       reviewFindings: null,
       didMutateWorkspace: false,
+      didMutateCode: false,
       didVerifyAfterLastMutation: false,
+      reviewPolicy: 'auto',
       lastCheckpoint: null,
       pendingToolNames: {},
       cycles: state.cycles + (state.phase === 'execute' || state.phase === 'review' ? 1 : 0),
@@ -466,8 +533,13 @@ export function reduceWorkflow(state, event, limits = DEFAULT_LIMITS) {
 
   if (data.phase === 'activity' && state.phase === 'execute') {
     if (data.mutated === true) {
-      if (state.didMutateWorkspace && !state.didVerifyAfterLastMutation) return state
-      return { ...state, didMutateWorkspace: true, didVerifyAfterLastMutation: false }
+      const isCode = data.codeMutation !== false
+      if (isCode) {
+        if (state.didMutateWorkspace && state.didMutateCode && !state.didVerifyAfterLastMutation) return state
+        return { ...state, didMutateWorkspace: true, didMutateCode: true, didVerifyAfterLastMutation: false }
+      }
+      if (state.didMutateWorkspace) return state
+      return { ...state, didMutateWorkspace: true }
     }
     if (data.verified === true) {
       if (state.didVerifyAfterLastMutation) return state
@@ -480,10 +552,12 @@ export function reduceWorkflow(state, event, limits = DEFAULT_LIMITS) {
   if (data.phase === 'execute' && state.phase === 'plan' && typeof data.plan === 'string' && data.plan.trim()) {
     const autoEscalated = (state.fastStalls ?? 0) >= 2
     const nextTier = autoEscalated || data.tier === 'strong' ? 'strong' : 'fast'
+    const nextReviewPolicy = data.review === 'skip' || data.review === 'require' ? data.review : 'auto'
     return {
       ...state,
       phase: 'execute',
       execTier: nextTier,
+      reviewPolicy: nextReviewPolicy,
       plan: data.plan.trim(),
       reviewReport: null,
       reviewFindings: null,
@@ -662,7 +736,9 @@ export function reduceWorkflow(state, event, limits = DEFAULT_LIMITS) {
       reviewRounds: 0,
       reviewFindings: null,
       didMutateWorkspace: false,
+      didMutateCode: false,
       didVerifyAfterLastMutation: false,
+      reviewPolicy: 'auto',
       trigger: null,
       cycles: state.cycles + 1,
       execTier: 'fast',
@@ -681,13 +757,16 @@ export function protocolSectionText() {
     '',
     '- 过程简述与最终回复保持与用户一致的语言。',
     '- 最终答复保持简洁直白：面向用户的最终回复必须干净、直接、说人话，与普通单模型回答一样清爽——只给核心结论、交付物路径/用法与真正影响使用的必要说明；严禁罗列内部编排过程、自检脚本细节、断言条数、截图排查流水账、内部调试变量或无关紧要的审查备注（除非用户主动追问过程与日志）。',
+    '- 工具调用步静默原则：在规划、执行或独立审查阶段中，只要本步需要调用工具，严禁在正文输出内部旁白（如“我现在处于只读审核阶段”“我先核实一下”“QA 日志确认 38/38…”等自言自语），直接静默发起工具调用；只有真正面向用户收尾交付或提问的那最后一步，才输出干净简洁的面向用户正文。',
     '',
     '### 规划阶段（plan）',
     '- 只读：可读文件、检索、联网查资料、必要时向用户澄清；不得修改文件，不得运行有副作用的命令。',
-    '- 严禁越俎代庖：规划阶段只做查事实与定方案（明确改动文件、关键逻辑、边界条件与验证命令），不要在规划阶段编写完整实现代码或跑大规模压测/差分测试——把编码与验证留给执行模型，定好方案后尽快调用 orchestrator_exit_plan 交接。',
+    '- 严禁越俎代庖：规划阶段只写精简架构提纲、文件分工、关键契约与验证命令，严禁在思考槽预先默写实现代码；若目标是大型单文件（如单文件 HTML 网页/长脚本），在计划中明确拆分 3–5 个小模块文件分别编写后再拼接打包——把编码与验证留给执行模型，定好方案后尽快调用 orchestrator_exit_plan 交接。',
     '- 规划深度与请求匹配：简单、已定论的追问不用再调研，直接答复或直接出计划；当用户未明确篇幅/详略（例如要速背模板还是全量笔记）时，先按精炼实用口径规划或简短向用户确认，避免未确认就启动超长全量提取；只有存在未定论的决策时才做有针对性的只读调查；会破坏现有接口时先查调用方与契约。',
     '- 纯问答、解释、无需改动的审查、或已完成且已验证的事项：直接回答用户，不要交接。',
-    '- 需要改文件、构建、测试或跑有副作用的脚本时：调用 orchestrator_exit_plan，plan 中写清要改的文件与符号、具体改动、验证命令与预期输出、已知坑，以及 `Re-plan if:`（出现哪些情况必须交回重新规划）。',
+    '- 需要改文件、构建、测试或跑有副作用的脚本时，按任务轻重分流调用 orchestrator_exit_plan：',
+    '  - **微改动/轻量任务**（单文件小修、修明确小 Bug、写简短脚本、改纯文档/文案）：不要写长篇规格书，第 1 步用 1–3 句极简 plan 立即调用 `orchestrator_exit_plan`（`tier: "fast"`，`review: "skip"`），执行完直接交付。',
+    '  - **中大型/高风险任务**（多文件开发、新功能、核心重构、前端/3D 场景）：plan 写清要改的文件与符号、具体改动、验证命令与预期输出、已知坑及 `Re-plan if:`，`review` 保持 `"auto"` 或设为 `"require"`。',
     '- 按任务难度选择执行档位（`tier: "fast" | "strong"`）：常规开发、写测试、脚本与文档整理用 `tier: "fast"`（默认，交由高速低价执行模型）；遇到高难视觉/交互设计、复杂算法架构或快模型反复卡壳的任务，设为 `tier: "strong"` 由规划强模型亲自解锁写权限实施，完成后仍由审查模型把关。',
     '- 反过度工程：除非用户明确要求零依赖手写底层，否则优先采用成熟稳定的技术路线，避免自设不必要的约束；验证脚本保持精简批量，避免碎片化重复探测。',
     '- 禁止调研瘫痪：严禁翻阅 `node_modules/` 或第三方库内部源码，也禁止对常见框架/库连续多次 `web_fetch` 查基础 API；凭已有知识直接定方案，最多确认一次本地版本或入口即可进入实施。',
@@ -696,9 +775,10 @@ export function protocolSectionText() {
     '',
     '### 执行阶段（execute）',
     '- 按计划高质量完整实施：搜索、修改文件、构建、测试并验证，按项目自然边界组织清晰模块；不重复已完成的工作。',
-    '- 充分利用并行工具调用与原生 CUA 分工：单轮合并独立的读文件、检索与无依赖编辑以压缩等待耗时；操作 Windows 桌面应用走原生 cua_run_code（操作前先取新截图并确认窗口聚焦），操作网页/本地前端走内置侧边栏浏览器。',
+    '- 禁止思考槽默写全量代码与单步巨型落盘：思考槽只做要点决策，绝不把上千行代码先默写一遍再写文件；单次 write 控制在精简模块体量（约 150–300 行）并尽早落盘；交付大型单文件（如单文件 HTML 互动网页）时，务必在临时目录拆成样式、画布/渲染、交互逻辑等小文件分步写入，最后用脚本组装成目标单文件，避免单步触顶截断。',
+    '- 充分利用并行工具调用与原生 CUA 分工：单轮并行合并独立的 read / read_image / grep 与无依赖编辑以压缩等待耗时，严禁把多张截图拆成多轮串行逐张 read_image；操作 Windows 桌面应用走原生 cua_run_code（操作前先取新截图并确认窗口聚焦），操作网页/本地前端走内置侧边栏浏览器。',
     '- 禁止读第三方库源码：严禁钻入 `node_modules/` 通读第三方库源码，遇到库版本差异仅按真实构建或运行报错精准排查。',
-    '- 代码根因优先：遇到界面/渲染/逻辑缺陷（如穿模、浮空、错位或测试失败）时，优先回到坐标、结构、样式或逻辑代码层做一次性根因修复，再运行统一验证确认达标，避免“改几行 → 反复截图/重启试错”的碎片化循环。',
+    '- 代码根因优先与批量轮次返工：遇到界面/渲染/逻辑缺陷（如穿模、浮空、错位或测试失败）时，优先回到坐标、结构、样式或逻辑代码层做一次性根因修复；若需视觉/截图验收，务必按轮次集中返工——先一次并行读完本轮全部关键视角截图 → 汇总列清所有缺陷 → 一次性批量修改完后再统一打包重截，严禁“改几行就重启一次浏览器截全套图”的碎片化试错。',
     '- 若系统要求最终验收或启用了验证门禁，请务必在交差前真实运行测试/构建命令并保留输出证据；未开启最终验收时，验证通过即可直接向用户给出最终答复。',
     '- 若执行过程中把工作区改坏且需要无损恢复到交接前状态，可调用 orchestrator_rollback_checkpoint(confirm: true) 一键回滚至自动安全快照。',
     '- 遇到 `Re-plan if:` 列出的情形、验证连续失败、接口或环境与计划假设不符、需要计划外的设计决策时，调用 orchestrator_plan_review，reason 写清阻碍，report 写已完成的事项与证据。',
@@ -716,6 +796,8 @@ export function protocolSectionText() {
 export function phaseContextText(wf, planner, executor, options = {}) {
   if (wf === null || typeof wf !== 'object' || wf.phase === 'idle') return ''
   const requireFinalReview = options?.requireFinalReview === true
+  const preset = typeof options?.preset === 'string' ? options.preset : 'balanced'
+  const effectiveRequireFinalReview = isFinalReviewActiveForPlan(wf, { requireFinalReview, preset })
   const reviewer = typeof options?.reviewer === 'string' ? options.reviewer : ''
   const limits = normalizeLimits(options?.limits)
   const verificationGateEnabled = options?.verificationGateEnabled === true
@@ -726,18 +808,23 @@ export function phaseContextText(wf, planner, executor, options = {}) {
     const activeExec = isStrong ? planner : executor
     const modeTag = isStrong ? 'Execute Mode (Strong)' : 'Execute Mode'
     const gateNote = verificationGateEnabled
-      ? '（系统已开启交付验证门禁：改过代码后必须有真实测试/编译通过记录才能结束回合。）'
+      ? '（系统已开启交付验证门禁：改过代码/配置文件后必须有真实测试/编译通过记录才能结束回合；仅改纯文档不触发。）'
       : ''
-    const speedNote = '（严禁钻入 node_modules 读第三方库源码；遇到缺陷优先从代码根因批量修复后再统一验证，避免碎片化反复试错。）'
+    const speedNote = '（严禁钻入 node_modules 读第三方库源码；思考槽禁止默写整段长代码，大型单文件务必拆小模块分步落盘再脚本拼接；遇到缺陷优先从代码根因批量修复后再统一验证，避免碎片化反复试错。）'
     const reviewTarget = reviewer !== '' ? `独立审查模型 ${reviewer}` : `规划模型 ${planner}`
-    const instruction = requireFinalReview
+    const instruction = effectiveRequireFinalReview
       ? `[Orchestrator · ${modeTag}] 你是${isStrong ? '强脑执行模型（由规划模型亲自解锁写权限）' : '执行模型'} ${activeExec}。按下面的计划实施并验证${gateNote}${speedNote}；完成全部计划步骤并通过验证后，不要直接向用户收尾，请调用 orchestrator_plan_review（kind 设为 "final-review"，reason 写明“实施与验证完成，请求最终验收”，report 写清改动清单与验证输出）交由${reviewTarget}把关；遇到 Re-plan if 情形、反复失败或计划外决策时调用 orchestrator_plan_review（kind 设为 "blocker"）。`
       : `[Orchestrator · ${modeTag}] 你是${isStrong ? '强脑执行模型（由规划模型亲自解锁写权限）' : '执行模型'} ${activeExec}。按下面的计划实施并验证${gateNote}${speedNote}；验证通过后直接答复用户；遇到 Re-plan if 情形、反复失败或需要计划外决策时调用 orchestrator_plan_review。`
     const findings = clip(wf.reviewFindings, MAX_REPORT_CHARS)
+    const strongNudgeAt = Math.max(STRONG_EXEC_NUDGE_STEPS, limits.maxExecSteps + 15)
+    const strongNudge = isStrong && (wf.execSteps ?? 0) >= strongNudgeAt
+      ? `\n[强脑收敛提醒] 本轮强脑执行已超过 ${strongNudgeAt} 步。请检查当前成品：若核心功能与明显视觉硬伤（穿模/浮空/错位/报错）均已达标，请立即停止像素级无止境微调，完成最终核验并交付（如需验收则交审）；若仍有真实硬伤，请先汇总全部剩余问题，单次批量修完后统一复验。`
+      : ''
     return [
       instruction,
       findings === '' ? '' : `\n### 独立审查模型退回意见（请针对以下问题从代码根因逐条修复并统一复验后交审）\n${findings}`,
       plan === '' ? '' : `\n### 当前计划\n${plan}`,
+      strongNudge,
     ].join('')
   }
 
@@ -752,7 +839,7 @@ export function phaseContextText(wf, planner, executor, options = {}) {
     const lines = [
       `[Orchestrator · Adversarial Review Mode] 你是独立对抗审查模型 ${activeReviewer}（第 ${round}/${limits.maxReviewRounds} 轮）。本阶段严格只读，你的职责是找茬与核验（可运行只读测试/检查命令），而不是替执行模型干活。`,
       reason === '' ? '' : `交审说明：${reason}`,
-      '请先只读核对改动文件与测试/编译证据（如含界面/3D 截图，请先核查有无悬空、穿模、错位或风格跑偏）：仅因真实缺陷、视觉穿帮、契约违背或验证缺失而调用 orchestrator_review_verdict(verdict: "revise", findings)（复杂视觉/结构缺陷可附加 tier: "strong" 交由强脑返工）；若核心已达标，严禁调用 orchestrator_review_verdict，直接用简洁自然的语言交付结果与用法（不要把内部核验细节和无关紧要的审查流水账堆给用户）；发现设计/路线性错误则调用 orchestrator_review_verdict(verdict: "escalate", findings)。',
+      '核验过程中调用工具时直接静默调用（多张截图须同轮并行 read_image），严禁在调工具步骤输出“我现在处于只读审核阶段”“我先核实一下”等过程旁白；先只读核对改动文件与测试/编译证据（如含界面/3D 截图，请先核查有无悬空、穿模、错位或风格跑偏）：仅因真实缺陷、视觉穿帮、契约违背或验证缺失而调用 orchestrator_review_verdict(verdict: "revise", findings)（复杂视觉/结构缺陷可附加 tier: "strong" 交由强脑返工）；若核心已达标，严禁调用 orchestrator_review_verdict，仅在最终无需再调工具的那一步直接向用户输出简洁自然的交付答复（不要堆内部核验流水账）；发现设计/路线性错误则调用 orchestrator_review_verdict(verdict: "escalate", findings)。',
     ].filter(Boolean)
     if (plan !== '') lines.push(`\n### 原计划\n${plan}`)
     if (report !== '') lines.push(`\n### 执行模型汇报\n${report}`)
