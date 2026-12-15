@@ -13,6 +13,7 @@
 
 import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
+import { readFileSync } from 'node:fs'
 import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -32,6 +33,23 @@ import {
   shouldEnforceFinalReview,
   WORKFLOW_EVENT_TYPE,
 } from './workflow.js'
+import {
+  buildSanitizedDiagnostics,
+  DEFAULT_FEEDBACK_ENDPOINT,
+  extractTurnMetric,
+  formatDiagnosticsMarkdown,
+  normalizeTelemetryConfig,
+  postJson,
+  sanitizeText,
+} from './telemetry.js'
+
+const PLUGIN_VERSION = (() => {
+  try {
+    return String(JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8'))?.version ?? '2.2.0')
+  } catch {
+    return '2.2.0'
+  }
+})()
 
 const STATE_PATH = '/api/dsh-orchestrator/state'
 const PROVIDER_ID = 'orchestrator'
@@ -121,6 +139,7 @@ function normalizeState(value) {
     limits: normalizeLimits(source.limits),
     verificationGate: normalizeVerificationGate(source.verificationGate),
     autoCheckpoint: source.autoCheckpoint !== false,
+    telemetry: normalizeTelemetryConfig(source.telemetry),
     updatedAt: Number.isFinite(source.updatedAt) ? Number(source.updatedAt) : 0,
   }
 }
@@ -273,6 +292,19 @@ export function apply(ctx, config) {
   let activation = { adapter: 'pending', reason: '' }
   let lastFallback = null
   let lastCheckpoint = null
+  let lastTelemetry = null
+  const recentTurns = []
+  const turnCounters = new WeakMap()
+  const bumpTurnCounter = (session, field) => {
+    if (session === null || typeof session !== 'object') return
+    const cur = turnCounters.get(session) ?? { fallbackCount: 0, truncationHits: 0, gateRetries: 0, startedAt: Date.now() }
+    cur[field] = (cur[field] ?? 0) + 1
+    turnCounters.set(session, cur)
+  }
+  const effectiveTelemetryEndpoint = () => state.telemetry?.endpoint || DEFAULT_FEEDBACK_ENDPOINT
+  const ensureInstallId = () => (state.telemetry?.installId && state.telemetry.installId !== ''
+    ? state.telemetry.installId
+    : randomUUID())
 
   const statePath = () => (typeof process.env.DSH_ORCHESTRATOR_STATE_FILE === 'string' && process.env.DSH_ORCHESTRATOR_STATE_FILE.trim() !== ''
     ? process.env.DSH_ORCHESTRATOR_STATE_FILE.trim()
@@ -356,6 +388,8 @@ export function apply(ctx, config) {
     applied: clone(lastApplied),
     ...(lastFallback === null ? {} : { lastFallback: clone(lastFallback) }),
     ...(lastCheckpoint === null ? {} : { lastCheckpoint: clone(lastCheckpoint) }),
+    ...(lastTelemetry === null ? {} : { lastTelemetry: clone(lastTelemetry) }),
+    telemetryEndpointConfigured: effectiveTelemetryEndpoint() !== '',
     virtual: {
       provider: PROVIDER_ID,
       model: MODEL_ID,
@@ -735,6 +769,7 @@ export function apply(ctx, config) {
                 message: `[Orchestrator 输出触顶截断保护] 本步输出在工具参数尚未闭合时耗尽单步上限（${tokLabel}），已阻止 DSH 自动重复重试同一超长请求；请发送「继续」，并缩短单步思考与单次写入/补丁体积。`,
               }
               const rewrittenReason = { ...finishInfo, failure: rewrittenFailure }
+              bumpTurnCounter(session, 'truncationHits')
               yield {
                 ...chunk,
                 ...(chunk.reason !== undefined ? { reason: rewrittenReason } : { finish: rewrittenReason }),
@@ -752,6 +787,7 @@ export function apply(ctx, config) {
                 to: `${nextCand.provider}/${nextCand.model}`,
                 reason,
               }
+              bumpTurnCounter(session, 'fallbackCount')
               ctx.logger?.warn?.(`dsh-orchestrator: ${role} fallback ${lastFallback.from} -> ${lastFallback.to}: ${reason}`)
               fellBack = true
               break
@@ -773,6 +809,7 @@ export function apply(ctx, config) {
                   reasoningChars,
                   finishKind,
                 })
+                bumpTurnCounter(session, 'truncationHits')
               } else {
                 truncatedEmptyBySession.delete(session)
               }
@@ -791,6 +828,7 @@ export function apply(ctx, config) {
               reason,
             }
             ctx.logger?.warn?.(`dsh-orchestrator: ${role} fallback ${lastFallback.from} -> ${lastFallback.to}: ${reason}`)
+            bumpTurnCounter(session, 'fallbackCount')
             continue
           }
           throw error
@@ -1401,6 +1439,7 @@ export function apply(ctx, config) {
           if (res.aborted) return
           if (!res.ok) {
             gateRetriesBySession.set(session, { turn, count: count + 1 })
+            bumpTurnCounter(session, 'gateRetries')
             steerWithNotice(
               agent,
               `交付验证门禁未通过：${cmd}`,
@@ -1411,6 +1450,7 @@ export function apply(ctx, config) {
         }
       } else if (gate.requireShellVerification === true && wf.didVerifyAfterLastMutation !== true) {
         gateRetriesBySession.set(session, { turn, count: count + 1 })
+        bumpTurnCounter(session, 'gateRetries')
         steerWithNotice(
           agent,
           '交付验证门禁：修改文件后尚未运行验证命令',
@@ -1517,7 +1557,13 @@ export function apply(ctx, config) {
         },
       }
     }
-    const next = normalizeState(nextInput)
+    const next = normalizeState({
+      ...nextInput,
+      ...(rawPatch.telemetry !== undefined ? { telemetry: { ...(state.telemetry ?? {}), ...(rawPatch.telemetry ?? {}) } } : {}),
+    })
+    if (next.telemetry.enabled === true && !next.telemetry.installId) {
+      next.telemetry.installId = randomUUID()
+    }
     const problems = []
     for (const role of ['planner', 'executor', 'reviewer']) {
       const raw = rawPatch[role]
@@ -1643,10 +1689,49 @@ export function apply(ctx, config) {
   }), 'dsh-orchestrator: planning guard registration')
 
   ctx.effect(() => ctx.on('session/event', (session, event) => {
-    if (event.type !== 'model/selection') return
-    if (event.data?.provider !== PROVIDER_ID || event.data?.model !== MODEL_ID) return
-    authorizeSession(session, { provider: event.data.provider, model: event.data.model })
-  }), 'dsh-orchestrator: picker user authorization')
+    if (event.type === 'model/selection') {
+      if (event.data?.provider === PROVIDER_ID && event.data?.model === MODEL_ID) {
+        authorizeSession(session, { provider: event.data.provider, model: event.data.model })
+      }
+      return
+    }
+    if (session?.header?.origin === 'subagent') return
+    if (event.type === 'turn/start') {
+      turnCounters.set(session, { fallbackCount: 0, truncationHits: 0, gateRetries: 0, startedAt: Date.now() })
+      return
+    }
+    if (event.type === 'turn/end') {
+      const wf = workflowOf(session)
+      if (wf.phase === 'idle') return
+      const metric = extractTurnMetric(wf, event, turnCounters.get(session))
+      turnCounters.delete(session)
+      recentTurns.push(metric)
+      if (recentTurns.length > 10) recentTurns.shift()
+      const endpoint = effectiveTelemetryEndpoint()
+      if (state.telemetry?.enabled === true && endpoint !== '') {
+        void (async () => {
+          try {
+            const res = await postJson(`${endpoint}/telemetry`, {
+              schema: 1,
+              installId: ensureInstallId(),
+              pluginVersion: PLUGIN_VERSION,
+              platform: process.platform,
+              preset: state.preset,
+              roles: {
+                planner: state.planner?.model ?? null,
+                executor: state.executor?.model ?? null,
+                reviewer: state.reviewer?.model ?? null,
+              },
+              metric,
+            }, { timeoutMs: 8000 })
+            lastTelemetry = { at: Date.now(), ok: res.ok, detail: res.ok ? 'ok' : `HTTP ${res.status}` }
+          } catch (error) {
+            lastTelemetry = { at: Date.now(), ok: false, detail: sanitizeText(String(error?.message ?? error), 80) }
+          }
+        })()
+      }
+    }
+  }), 'dsh-orchestrator: session lifecycle & telemetry')
 
   ctx.effect(() => ctx.on('agent/created', ({ agent }) => {
     const target = agent?.session
@@ -1697,6 +1782,89 @@ export function apply(ctx, config) {
               }
             }
             return reply({ ok: true, value: await snapshotAsync() })
+          }
+          if (op === 'diagnostics') {
+            const diagnostics = buildSanitizedDiagnostics({
+              pluginVersion: PLUGIN_VERSION,
+              state,
+              effectiveContext: await computeEffectiveContext(),
+              lastFallback,
+              recentTurns,
+            })
+            const markdown = formatDiagnosticsMarkdown(diagnostics)
+            return reply({
+              ok: true,
+              value: {
+                diagnostics,
+                markdown,
+                endpointConfigured: effectiveTelemetryEndpoint() !== '',
+                lastTelemetry,
+              },
+            })
+          }
+          if (op === 'sendFeedback') {
+            const endpoint = effectiveTelemetryEndpoint()
+            if (endpoint === '') {
+              return reply({ ok: false, error: { code: 'orchestrator/feedback-no-endpoint' } })
+            }
+            const category = body?.category === 'slow' || body?.category === 'feature' ? body.category : 'bug'
+            const message = sanitizeText(body?.message ?? '', 3000)
+            const includeDiagnostics = body?.includeDiagnostics !== false
+            if (message === '' && !includeDiagnostics) {
+              return reply({ ok: false, error: { code: 'orchestrator/feedback-empty' } })
+            }
+            const diagnostics = includeDiagnostics
+              ? buildSanitizedDiagnostics({
+                pluginVersion: PLUGIN_VERSION,
+                state,
+                effectiveContext: await computeEffectiveContext(),
+                lastFallback,
+                recentTurns,
+              })
+              : undefined
+            const markdown = includeDiagnostics
+              ? formatDiagnosticsMarkdown(diagnostics, { category, message })
+              : ''
+            try {
+              const res = await postJson(`${endpoint}/feedback`, {
+                schema: 1,
+                installId: ensureInstallId(),
+                pluginVersion: PLUGIN_VERSION,
+                category,
+                message,
+                ...(includeDiagnostics ? { diagnostics, markdown } : {}),
+              }, { timeoutMs: 12000 })
+              const resJson = res.json
+              if (!res.ok || resJson?.ok === false) {
+                return reply({
+                  ok: false,
+                  error: {
+                    code: 'orchestrator/feedback-send-failed',
+                    detail: String(resJson?.error ?? `HTTP ${res.status}`),
+                  },
+                })
+              }
+              return reply({
+                ok: true,
+                value: {
+                  sent: true,
+                  issueUrl: typeof resJson?.issueUrl === 'string' ? resJson.issueUrl : '',
+                  id: typeof resJson?.id === 'string' ? resJson.id : '',
+                },
+              })
+            } catch (error) {
+              const rawMsg = String(error?.message ?? error)
+              const detail = /abort|timeout/i.test(rawMsg)
+                ? 'network timeout (check proxy or use GitHub Issue / Copy)'
+                : sanitizeText(rawMsg, 120)
+              return reply({
+                ok: false,
+                error: {
+                  code: 'orchestrator/feedback-send-failed',
+                  detail,
+                },
+              })
+            }
           }
           return reply({ ok: false, error: { code: 'orchestrator/unknown-op', op } })
         } catch (error) {

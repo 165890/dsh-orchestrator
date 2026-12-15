@@ -5,3 +5,4 @@ Thumbs.db
 .env*
 *.tmp
 .tmp-*
+relay-worker/wrangler.local.toml

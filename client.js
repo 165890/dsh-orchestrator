@@ -183,6 +183,33 @@ window.__ModuleLoader__.load({
         traceActCompleted: '本轮完成',
         liveWorkingAria: (phase, model) => `当前运行中：${phase} · ${model}`,
         routeUnavailable: (provider, model) => `当前已保存的模型（${provider} / ${model}）暂不可用或对应插件未启用，请重新选择提供商与模型。`,
+        feedbackTitle: '反馈与体验改进',
+        feedbackSub: '遇到卡慢、报错或有新想法，可一键导出脱敏诊断信息反馈；也可自愿开启匿名回合指标上报帮助优化插件。',
+        feedbackCatBug: 'Bug 反馈',
+        feedbackCatSlow: '速度偏慢',
+        feedbackCatFeature: '功能建议',
+        feedbackPlaceholder: '简单描述你遇到的问题、复现步骤或建议（不会附带任何聊天正文与本地路径）…',
+        feedbackIncludeDiag: '附带脱敏诊断报告（插件版本、模型搭配与最近回合数值指标）',
+        feedbackPreviewShow: '预览脱敏报告',
+        feedbackPreviewHide: '收起预览',
+        feedbackPreviewLoading: '正在生成脱敏诊断报告…',
+        feedbackSendDirect: '直接提交反馈',
+        feedbackSending: '提交中…',
+        feedbackSent: '已收到你的反馈，感谢！',
+        feedbackSentWithLink: '已提交反馈并生成 Issue，感谢！',
+        feedbackOpenGithub: '打开 GitHub Issue（预填）',
+        feedbackCopy: '复制脱敏诊断报告',
+        feedbackCopied: '已复制（可直接贴到评论区或私信）',
+        feedbackCopyFailed: '复制失败，请从上方预览框手动复制',
+        feedbackEmpty: '请填写反馈内容或勾选附带诊断报告',
+        feedbackNoEndpoint: '当前尚未配置直传中转接口：请使用「打开 GitHub Issue」或「复制脱敏诊断报告」',
+        feedbackSendFailed: (detail) => `提交失败：${detail}`,
+        telemetryTitle: '参与匿名体验改进计划（默认关闭）',
+        telemetryHint: '仅在每轮结束时上报纯数值指标（版本、预设、模型名称、耗时、步数、截断/门禁次数）；绝不上报任何对话内容、代码、命令或本地路径。',
+        telemetryEndpointLabel: '反馈 / 遥测中转接口 URL（可选，支持自建 Cloudflare Worker）',
+        telemetryEndpointPlaceholder: 'https://your-worker.workers.dev',
+        telemetryLastSent: (time) => `最近上报成功 · ${time}`,
+        telemetryLastFailed: (detail) => `最近上报失败：${detail}`,
       },
       en: {
         navLabel: 'Orchestrator',
@@ -318,6 +345,33 @@ window.__ModuleLoader__.load({
         traceActCompleted: 'Done',
         liveWorkingAria: (phase, model) => `Running: ${phase} · ${model}`,
         routeUnavailable: (provider, model) => `Saved route (${provider} / ${model}) is currently unavailable or its provider plugin is disabled. Please choose another model.`,
+        feedbackTitle: 'Feedback & Diagnostics',
+        feedbackSub: 'Report bugs or slowness with a sanitized diagnostic bundle, or opt in to anonymous turn metrics to help improve the plugin.',
+        feedbackCatBug: 'Bug report',
+        feedbackCatSlow: 'Slowness',
+        feedbackCatFeature: 'Feature idea',
+        feedbackPlaceholder: 'Describe what happened or what you suggest (no chat content or local paths are included)…',
+        feedbackIncludeDiag: 'Include sanitized diagnostics (plugin version, model pair, recent numeric turn metrics)',
+        feedbackPreviewShow: 'Preview diagnostics',
+        feedbackPreviewHide: 'Hide preview',
+        feedbackPreviewLoading: 'Generating sanitized diagnostics…',
+        feedbackSendDirect: 'Submit feedback',
+        feedbackSending: 'Submitting…',
+        feedbackSent: 'Feedback received, thank you!',
+        feedbackSentWithLink: 'Feedback submitted and Issue created, thank you!',
+        feedbackOpenGithub: 'Open GitHub Issue (pre-filled)',
+        feedbackCopy: 'Copy sanitized report',
+        feedbackCopied: 'Copied to clipboard',
+        feedbackCopyFailed: 'Copy failed — please copy from the preview box above',
+        feedbackEmpty: 'Please enter a message or include diagnostics',
+        feedbackNoEndpoint: 'No direct relay endpoint configured yet — use GitHub Issue or Copy sanitized report',
+        feedbackSendFailed: (detail) => `Submit failed: ${detail}`,
+        telemetryTitle: 'Share anonymous usage metrics (off by default)',
+        telemetryHint: 'Sends numeric per-turn metrics only (version, preset, model names, duration, step counts, truncation/gate hits). Never sends prompts, code, commands, or local paths.',
+        telemetryEndpointLabel: 'Feedback / Telemetry relay URL (optional self-hosted Cloudflare Worker)',
+        telemetryEndpointPlaceholder: 'https://your-worker.workers.dev',
+        telemetryLastSent: (time) => `Last telemetry sent · ${time}`,
+        telemetryLastFailed: (detail) => `Last telemetry failed: ${detail}`,
       },
     }
 
@@ -406,6 +460,9 @@ window.__ModuleLoader__.load({
         }
         if (details.code === 'orchestrator/unknown-op') return text.unknownOp
         if (details.code === 'orchestrator/host-disabled') return text.hostDisabled
+        if (details.code === 'orchestrator/feedback-no-endpoint') return text.feedbackNoEndpoint
+        if (details.code === 'orchestrator/feedback-empty') return text.feedbackEmpty
+        if (details.code === 'orchestrator/feedback-send-failed') return text.feedbackSendFailed(String(details.detail ?? ''))
       }
       const message = typeof error?.message === 'string' ? error.message : ''
       return message === '' ? text.unknownOp : message
@@ -1500,6 +1557,247 @@ window.__ModuleLoader__.load({
 
     // ------------------------------------------------------------------ page
 
+    /** Settings section 5: user feedback, sanitized diagnostics, and opt-in telemetry. */
+    function FeedbackSection({ doc, commit }) {
+      const T = useLocale()
+      const [category, setCategory] = useState('bug')
+      const [message, setMessage] = useState('')
+      const [includeDiag, setIncludeDiag] = useState(true)
+      const [previewOpen, setPreviewOpen] = useState(false)
+      const [previewText, setPreviewText] = useState('')
+      const [busy, setBusy] = useState(false)
+      const [notice, setNotice] = useState({ kind: 'idle', text: '', url: '' })
+      const [endpointDraft, setEndpointDraft] = useState(doc?.telemetry?.endpoint ?? '')
+      const endpointFocused = useRef(false)
+
+      useEffect(() => {
+        if (!endpointFocused.current) setEndpointDraft(doc?.telemetry?.endpoint ?? '')
+      }, [doc?.telemetry?.endpoint])
+
+      const loadDiagnostics = async () => {
+        const res = await postState({ op: 'diagnostics' })
+        const md = typeof res?.markdown === 'string' ? res.markdown : ''
+        setPreviewText(md)
+        return md
+      }
+
+      const togglePreview = async () => {
+        if (previewOpen) {
+          setPreviewOpen(false)
+          return
+        }
+        setPreviewOpen(true)
+        setPreviewText(T.feedbackPreviewLoading)
+        try {
+          await loadDiagnostics()
+        } catch (err) {
+          setPreviewText(describeError(err))
+        }
+      }
+
+      const copyReport = async () => {
+        if (busy) return
+        setBusy(true)
+        try {
+          const md = includeDiag ? (previewText && previewText !== T.feedbackPreviewLoading ? previewText : await loadDiagnostics()) : ''
+          const full = [message.trim(), md].filter(Boolean).join('\n\n')
+          if (full === '') {
+            setNotice({ kind: 'error', text: T.feedbackEmpty, url: '' })
+            return
+          }
+          let ok = false
+          if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+            try { await navigator.clipboard.writeText(full); ok = true } catch {}
+          }
+          if (!ok && typeof document !== 'undefined' && document.body?.appendChild) {
+            const ta = document.createElement('textarea')
+            ta.value = full
+            ta.style.position = 'fixed'
+            ta.style.opacity = '0'
+            document.body.appendChild(ta)
+            ta.select()
+            try { ok = document.execCommand('copy') } catch {}
+            ta.remove()
+          }
+          setNotice({ kind: ok ? 'ok' : 'error', text: ok ? T.feedbackCopied : T.feedbackCopyFailed, url: '' })
+        } catch (err) {
+          setNotice({ kind: 'error', text: describeError(err), url: '' })
+        } finally {
+          setBusy(false)
+        }
+      }
+
+      const openGithubIssue = async () => {
+        if (busy) return
+        setBusy(true)
+        try {
+          const md = includeDiag ? (previewText && previewText !== T.feedbackPreviewLoading ? previewText : await loadDiagnostics()) : ''
+          const prefixMap = { bug: '[Bug]', slow: '[Perf]', feature: '[Feature]' }
+          const labelMap = { bug: 'bug', slow: 'performance', feature: 'enhancement' }
+          const firstLine = message.trim().split(/\r?\n/)[0]?.slice(0, 80) ?? ''
+          const title = `${prefixMap[category] ?? '[Feedback]'} ${firstLine || 'dsh-tribrain feedback'}`
+          let body = [message.trim(), md].filter(Boolean).join('\n\n')
+          if (encodeURIComponent(body).length > 3800) body = `${body.slice(0, 2200)}\n\n…(truncated)`
+          const params = new URLSearchParams({ title, labels: labelMap[category] ?? 'bug', body })
+          const url = `https://github.com/165890/dsh-orchestrator/issues/new?${params.toString()}`
+          if (typeof window !== 'undefined' && typeof window.open === 'function') {
+            window.open(url, '_blank', 'noopener,noreferrer')
+          }
+        } catch (err) {
+          setNotice({ kind: 'error', text: describeError(err), url: '' })
+        } finally {
+          setBusy(false)
+        }
+      }
+
+      const sendDirect = async () => {
+        if (busy) return
+        if (message.trim() === '' && !includeDiag) {
+          setNotice({ kind: 'error', text: T.feedbackEmpty, url: '' })
+          return
+        }
+        setBusy(true)
+        setNotice({ kind: 'idle', text: T.feedbackSending, url: '' })
+        try {
+          const res = await postState({ op: 'sendFeedback', category, message, includeDiagnostics: includeDiag })
+          const url = typeof res?.issueUrl === 'string' ? res.issueUrl : ''
+          setNotice({ kind: 'ok', text: url ? T.feedbackSentWithLink : T.feedbackSent, url })
+          setMessage('')
+        } catch (err) {
+          setNotice({ kind: 'error', text: describeError(err), url: '' })
+        } finally {
+          setBusy(false)
+        }
+      }
+
+      const lastTm = doc?.lastTelemetry
+      const noticeColor = notice.kind === 'error'
+        ? 'var(--dsw-alias-state-error-primary)'
+        : notice.kind === 'ok'
+          ? 'var(--dsw-alias-state-success-primary)'
+          : 'var(--dsw-alias-label-secondary)'
+
+      return h('section', { className: 'orc-role', key: 'feedback' }, [
+        h('header', { className: 'orc-role-head', key: 'head' }, [
+          h('span', {
+            className: 'orc-step',
+            key: 'step',
+            style: { color: 'var(--dsw-alias-brand-primary)', borderColor: 'var(--dsw-alias-brand-primary)' },
+            'aria-hidden': 'true',
+          }, '5'),
+          h('div', { className: 'orc-role-titles', key: 'titles' }, [
+            h('span', { className: 'orc-role-title', key: 'title' }, T.feedbackTitle),
+            h('span', { className: 'orc-role-sub', key: 'sub' }, T.feedbackSub),
+          ]),
+        ]),
+        h('div', { className: 'orc-preset-row', key: 'cats' }, [
+          ...[['bug', T.feedbackCatBug], ['slow', T.feedbackCatSlow], ['feature', T.feedbackCatFeature]].map(([id, label]) => h('button', {
+            key: id,
+            type: 'button',
+            className: 'orc-preset-btn',
+            'data-active': category === id ? 'true' : 'false',
+            onClick: () => { setCategory(id) },
+          }, label)),
+        ]),
+        h('textarea', {
+          key: 'msg',
+          className: 'orc-textarea',
+          rows: 3,
+          placeholder: T.feedbackPlaceholder,
+          value: message,
+          onChange: (e) => { setMessage(e.target.value) },
+        }),
+        h('div', { className: 'orc-role-foot', key: 'diag-row' }, [
+          h('div', { className: 'orc-sync', key: 'inc' }, [
+            h(Switch, {
+              key: 'sw',
+              checked: includeDiag,
+              label: T.feedbackIncludeDiag,
+              onChange: (next) => { setIncludeDiag(next) },
+            }),
+            h('div', { className: 'orc-sync-text', key: 'txt' }, [
+              h('span', { className: 'orc-sync-title', key: 'title' }, T.feedbackIncludeDiag),
+            ]),
+          ]),
+          h('button', {
+            key: 'prev-btn',
+            type: 'button',
+            className: 'orc-apply',
+            onClick: () => { void togglePreview() },
+          }, previewOpen ? T.feedbackPreviewHide : T.feedbackPreviewShow),
+        ]),
+        previewOpen
+          ? h('pre', { className: 'orc-diag-pre', key: 'prev-box' }, previewText)
+          : null,
+        h('div', { className: 'orc-fb-actions', key: 'actions' }, [
+          doc?.telemetryEndpointConfigured === true
+            ? h('button', {
+              key: 'send',
+              type: 'button',
+              className: 'orc-preset-btn',
+              'data-active': 'true',
+              disabled: busy,
+              onClick: () => { void sendDirect() },
+            }, busy ? T.feedbackSending : T.feedbackSendDirect)
+            : null,
+          h('button', {
+            key: 'gh',
+            type: 'button',
+            className: 'orc-apply',
+            disabled: busy,
+            onClick: () => { void openGithubIssue() },
+          }, T.feedbackOpenGithub),
+          h('button', {
+            key: 'copy',
+            type: 'button',
+            className: 'orc-apply',
+            disabled: busy,
+            onClick: () => { void copyReport() },
+          }, T.feedbackCopy),
+        ]),
+        notice.text !== ''
+          ? h('div', { className: 'orc-hint', key: 'notice', style: { color: noticeColor } }, [
+            notice.text,
+            notice.url ? ' ' : null,
+            notice.url ? h('a', { href: notice.url, target: '_blank', rel: 'noopener noreferrer', style: { color: 'var(--dsw-alias-brand-primary)' } }, notice.url) : null,
+          ])
+          : null,
+        h('div', { className: 'orc-divider', key: 'div' }),
+        h('div', { className: 'orc-sync', key: 'tm-toggle' }, [
+          h(Switch, {
+            key: 'sw',
+            checked: doc?.telemetry?.enabled === true,
+            label: T.telemetryTitle,
+            onChange: (next) => { commit({ telemetry: { ...(doc?.telemetry ?? {}), enabled: next } }) },
+          }),
+          h('div', { className: 'orc-sync-text', key: 'txt' }, [
+            h('span', { className: 'orc-sync-title', key: 'title' }, T.telemetryTitle),
+            h('span', { className: 'orc-hint', key: 'hint' }, T.telemetryHint),
+          ]),
+        ]),
+        h(Field, { key: 'ep', fieldKey: 'telemetryEndpoint', label: T.telemetryEndpointLabel }, h('input', {
+          className: 'orc-input',
+          type: 'url',
+          placeholder: T.telemetryEndpointPlaceholder,
+          value: endpointDraft,
+          onFocus: () => { endpointFocused.current = true },
+          onBlur: () => { endpointFocused.current = false },
+          onChange: (e) => {
+            const nextEp = e.target.value
+            setEndpointDraft(nextEp)
+            commit({ telemetry: { ...(doc?.telemetry ?? {}), endpoint: nextEp } })
+          },
+        })),
+        lastTm
+          ? h('span', {
+            className: 'orc-hint',
+            key: 'tm-status',
+            style: lastTm.ok === false ? { color: 'var(--dsw-alias-state-error-primary)' } : undefined,
+          }, lastTm.ok ? T.telemetryLastSent(formatTime(lastTm.at)) : T.telemetryLastFailed(lastTm.detail ?? ''))
+          : null,
+      ])
+    }
+
     /**
      * The Settings page: load the preference and the catalog, then edit both
      * roles with debounced saves.
@@ -2050,6 +2348,8 @@ window.__ModuleLoader__.load({
             : null,
         ]),
 
+        h(FeedbackSection, { key: 'feedback', doc, commit }),
+
         h('footer', { className: 'orc-foot', key: 'foot' }, [
           h('span', { className: 'orc-status', key: 'status' }, summary),
           h('div', { className: 'orc-foot-end', key: 'end' }, [
@@ -2206,6 +2506,9 @@ span:has(> [data-provider-id="orchestrator"]) + span[class*="triggerEffort"]{dis
 .orc-input{width:100%;box-sizing:border-box;height:32px;padding:0 10px;border:1px solid var(--dsw-alias-border-l2);border-radius:8px;background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-primary);font-family:inherit;font-size:12px}
 .orc-input:focus-visible,.orc-textarea:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:1px;border-color:var(--dsw-alias-brand-primary)}
 .orc-textarea{width:100%;box-sizing:border-box;padding:8px 10px;border:1px solid var(--dsw-alias-border-l2);border-radius:8px;background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-primary);font-family:inherit;font-size:12px;line-height:18px;resize:vertical}
+.orc-fb-actions{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.orc-diag-pre{margin:0;padding:10px 12px;max-height:220px;overflow:auto;border:1px solid var(--dsw-alias-border-l2);border-radius:8px;background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-secondary);font-family:monospace;font-size:11px;line-height:16px;white-space:pre-wrap;word-break:break-word}
+.orc-divider{height:1px;background:var(--dsw-alias-border-l2);margin:2px 0}
 .orc-trace-box{display:flex;flex-direction:column;gap:4px;margin-top:4px;padding:6px 8px 4px;border-top:0.5px solid var(--dsw-alias-border-l2)}
 .orc-trace-head{font-size:11px;line-height:16px;font-weight:500;color:var(--dsw-alias-label-tertiary,var(--dsw-alias-label-secondary))}
 .orc-trace-list{display:flex;flex-direction:column;gap:3px}
