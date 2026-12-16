@@ -42,6 +42,7 @@ function summarizeRole(route, fallbacks) {
 }
 
 export function extractTurnMetric(wf, turnEndEvent, counters = {}) {
+  const src = wf?.lastTurnSummary && typeof wf.lastTurnSummary === 'object' ? wf.lastTurnSummary : wf
   const reason = turnEndEvent?.data?.reason
   const outcome = typeof reason?.kind === 'string' && reason.kind !== '' ? reason.kind : 'completed'
   const rawCode = reason?.error?.code ?? reason?.failure?.code ?? ''
@@ -55,13 +56,14 @@ export function extractTurnMetric(wf, turnEndEvent, counters = {}) {
     at: Date.now(),
     outcome,
     ...(errorCode === '' ? {} : { errorCode }),
-    handoffs: Number(wf?.handoffs ?? 0),
-    cycles: Number(wf?.cycles ?? 0),
-    planSteps: Number(wf?.planSteps ?? 0),
-    execSteps: Number(wf?.execSteps ?? 0),
-    execTier: wf?.execTier === 'strong' ? 'strong' : 'fast',
-    reviewPolicy: wf?.reviewPolicy === 'skip' || wf?.reviewPolicy === 'require' ? wf.reviewPolicy : 'auto',
-    reviewRounds: Number(wf?.reviewRounds ?? 0),
+    handoffs: Number(src?.handoffs ?? 0),
+    cycles: Number(src?.cycles ?? 0),
+    planSteps: Number(src?.planSteps ?? 0),
+    execSteps: Number(src?.execSteps ?? 0),
+    reviewSteps: Number(src?.reviewSteps ?? 0),
+    execTier: src?.execTier === 'strong' ? 'strong' : 'fast',
+    reviewPolicy: src?.reviewPolicy === 'skip' || src?.reviewPolicy === 'require' ? src.reviewPolicy : 'auto',
+    reviewRounds: Number(src?.reviewRounds ?? 0),
     durationMs,
     fallbackCount: Number(counters?.fallbackCount ?? 0),
     truncationHits: Number(counters?.truncationHits ?? 0),
@@ -436,6 +438,12 @@ function postJsonViaProxy(targetUrl, proxyUrl, bodyStr, timeoutMs) {
   })
 }
 
+function isTransientProxyError(err) {
+  const code = String(err?.code ?? '')
+  const msg = String(err?.message ?? '')
+  return /ECONNRESET|socket disconnected|EPIPE|ETIMEDOUT|hang up/i.test(`${code} ${msg}`)
+}
+
 export async function postJson(targetUrl, payload, options = {}) {
   const timeoutMs = Number(options.timeoutMs ?? 10000)
   const bodyStr = JSON.stringify(payload)
@@ -444,6 +452,14 @@ export async function postJson(targetUrl, payload, options = {}) {
     try {
       return await postJsonViaProxy(targetUrl, proxyUrl, bodyStr, timeoutMs)
     } catch (proxyErr) {
+      if (isTransientProxyError(proxyErr)) {
+        await new Promise((r) => setTimeout(r, 300))
+        try {
+          return await postJsonViaProxy(targetUrl, proxyUrl, bodyStr, timeoutMs)
+        } catch (retryErr) {
+          proxyErr = retryErr
+        }
+      }
       try {
         return await postJsonDirect(targetUrl, bodyStr, Math.min(timeoutMs, 6000))
       } catch (directErr) {

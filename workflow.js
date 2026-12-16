@@ -5,6 +5,12 @@ export const MAX_CONSECUTIVE_ERROR_STEPS = 3
 export const PLAN_NUDGE_STEPS = 8
 export const MAX_REVIEW_ROUNDS = 2
 export const STRONG_EXEC_NUDGE_STEPS = 45
+export const STRONG_EXEC_HARD_CAP = 75
+
+export function strongHardCapOf(limits = DEFAULT_LIMITS) {
+  const l = normalizeLimits(limits)
+  return Math.max(50, l.maxExecSteps * 2 + 15)
+}
 
 export const DEFAULT_LIMITS = Object.freeze({
   maxExecSteps: MAX_EXEC_STEPS,
@@ -75,7 +81,7 @@ const GIT_READ_SUBCOMMANDS_RE = /^git\s+(?:status|diff|log|show|rev-parse|ls-fil
 const GIT_BRANCH_READ_RE = /^git\s+branch(?:\s+(?:--show-current|-a|--all|-r|--remotes|-v|-vv|--list))*$/i
 const GIT_TAG_READ_RE = /^git\s+tag(?:\s+(?:-l|--list))?$/i
 const GIT_REMOTE_READ_RE = /^git\s+remote(?:\s+(?:-v|--verbose|show(?:\s+\S+)?))?$/i
-const FS_READ_COMMANDS_RE = /^(?:pwd|get-location|ls|dir|get-childitem|cat|type|get-content|head|tail|wc|stat|file|which|where|where\.exe|get-command|tree|findstr|rg|select-string|test-path|get-item|get-itemproperty)(?:\s|$)/i
+const FS_READ_COMMANDS_RE = /^(?:pwd|get-location|ls|dir|get-childitem|cat|type|get-content|head|tail|wc|stat|file|which|where|where\.exe|get-command|tree|findstr|rg|select-string|test-path|get-item|get-itemproperty|get-filehash|sha256sum|md5sum)(?:\s|$)/i
 const SYS_READ_COMMANDS_RE = /^(?:(?:get-process|tasklist|get-ciminstance|get-wmiobject|netstat|get-nettcpconnection|get-service)(?:\s|$)|ipconfig(?:\s+\/all)?$)/i
 const NODE_CHECK_RE = /^node\s+--check\s+\S/
 const TSC_NOEMIT_RE = /^tsc\b.*\s--noemit(?:\s|$)/i
@@ -95,7 +101,7 @@ const SAFE_REVIEW_VERIFY_HEAD_RE = /^(?:(?:npm|pnpm|yarn|bun)\s+(?:test|run\s+(?
 const PS_ERROR_PREF_RE = /^\$ErrorActionPreference\s*=\s*'(?:Continue|SilentlyContinue)'$/i
 const SAFE_CD_RE = /^(?:cd|Set-Location)\s+(?:-LiteralPath\s+|-Path\s+)?(?:'[^'$`;|><{}]*'|"[^"$`;|><{}]*"|[^\s&|;><`{}]+)$/i
 const SAFE_ENV_ENCODING_RE = /^\$env:(?:PYTHONIOENCODING|PYTHONUTF8|LC_ALL|LANG)\s*=\s*(?:'[A-Za-z0-9._-]+'|"[A-Za-z0-9._-]+")$/i
-const SAFE_ECHO_LINE_RE = /^(?:Write-Output|echo)\s+(?:'[^'$`;|><{}]*'|"[^"$`;|><{}]*")$/i
+const SAFE_ECHO_LINE_RE = /^(?:Write-Output|echo)\s+(?:'[^'$`;|><{}]*'|"(?:[^"$`;|><{}]|\$(?:LASTEXITCODE|\?))*")$/i
 
 function splitUnquotedSemicolons(line) {
   const parts = []
@@ -141,6 +147,14 @@ function isReadOnlyHead(segment) {
   )
 }
 
+function unwrapSafeReadOnlyProp(segment) {
+  const m = segment.match(/^\(([^();|&><`{}]+)\)\.[A-Za-z_][A-Za-z0-9_]*$/)
+  if (!m) return segment
+  const inner = m[1].trim()
+  if (inner === '' || inner.includes('$(')) return segment
+  return isReadOnlyHead(inner) ? inner : segment
+}
+
 export function isReadOnlyShellCommand(command, options = {}) {
   if (typeof command !== 'string') return false
   const rawLines = command.split(/\r?\n/).map(line => line.trim()).filter(Boolean)
@@ -164,7 +178,8 @@ export function isReadOnlyShellCommand(command, options = {}) {
     if (cleaned === '' || SHELL_BANNED_RE.test(cleaned)) return false
     const segments = cleaned.split('|').map(part => part.trim())
     if (segments.some(part => part === '')) return false
-    const headOk = isReadOnlyHead(segments[0]) || (allowVerification && SAFE_REVIEW_VERIFY_HEAD_RE.test(segments[0]))
+    const head = unwrapSafeReadOnlyProp(segments[0])
+    const headOk = isReadOnlyHead(head) || (allowVerification && SAFE_REVIEW_VERIFY_HEAD_RE.test(head))
     if (!headOk) return false
     for (let i = 1; i < segments.length; i += 1) {
       if (!PIPE_FILTER_RE.test(segments[i])) return false
@@ -337,6 +352,7 @@ export function initialWorkflow() {
     phaseStartedAt: 0,
     execTier: 'fast',
     fastStalls: 0,
+    lastTurnSummary: null,
   }
 }
 
@@ -366,6 +382,7 @@ export function reduceWorkflow(state, event, limits = DEFAULT_LIMITS) {
       ...state,
       trace: [],
       phaseStartedAt: evTime,
+      lastTurnSummary: null,
     }
   }
 
@@ -391,6 +408,21 @@ export function reduceWorkflow(state, event, limits = DEFAULT_LIMITS) {
         at: evTime,
       })
       : (state.trace ?? [])
+    const nextCycles = state.cycles + (state.phase === 'execute' || state.phase === 'review' ? 1 : 0)
+    const sumPhaseSteps = (ph) => nextTrace.reduce((acc, item) => (item.phase === ph ? acc + Number(item.steps ?? 0) : acc), 0)
+    const planStepsSum = sumPhaseSteps('plan') || (state.phase === 'plan' ? Number(state.planSteps ?? 0) : 0)
+    const execStepsSum = sumPhaseSteps('execute')
+    const reviewStepsSum = sumPhaseSteps('review')
+    const lastTurnSummary = {
+      planSteps: planStepsSum,
+      execSteps: execStepsSum,
+      reviewSteps: reviewStepsSum,
+      handoffs: nextTrace.filter(item => item.action !== 'completed').length,
+      reviewRounds: Number(state.reviewRounds ?? 0),
+      execTier: (state.execTier === 'strong' || nextTrace.some(item => item.phase === 'execute' && item.tier === 'strong')) ? 'strong' : 'fast',
+      reviewPolicy: state.reviewPolicy ?? 'auto',
+      cycles: nextCycles,
+    }
     return {
       ...state,
       phase: 'plan',
@@ -404,13 +436,14 @@ export function reduceWorkflow(state, event, limits = DEFAULT_LIMITS) {
       reviewPolicy: 'auto',
       lastCheckpoint: null,
       pendingToolNames: {},
-      cycles: state.cycles + (state.phase === 'execute' || state.phase === 'review' ? 1 : 0),
+      cycles: nextCycles,
       ...RESET_COUNTERS,
       trigger: null,
       trace: nextTrace,
       phaseStartedAt: 0,
       execTier: 'fast',
       fastStalls: 0,
+      lastTurnSummary,
     }
   }
 
@@ -505,6 +538,26 @@ export function reduceWorkflow(state, event, limits = DEFAULT_LIMITS) {
         ...RESET_COUNTERS,
         handoffs: state.handoffs + 1,
         fastStalls: state.execTier === 'strong' ? (state.fastStalls ?? 0) : (state.fastStalls ?? 0) + 1,
+      }
+    }
+    const strongCap = strongHardCapOf(effectiveLimits)
+    if (state.execTier === 'strong' && nextSteps >= strongCap) {
+      return {
+        ...state,
+        phase: 'plan',
+        reviewReport: null,
+        trigger: 'strong-step-cap',
+        trace: pushTrace(state.trace, {
+          phase: 'execute',
+          tier: 'strong',
+          action: 'strong-step-cap',
+          steps: nextSteps,
+          durationMs: calcDuration(state.phaseStartedAt, evTime),
+          at: evTime,
+        }),
+        phaseStartedAt: evTime,
+        ...RESET_COUNTERS,
+        handoffs: state.handoffs + 1,
       }
     }
     return {
@@ -761,7 +814,7 @@ export function protocolSectionText() {
     '',
     '### 规划阶段（plan）',
     '- 只读：可读文件、检索、联网查资料、必要时向用户澄清；不得修改文件，不得运行有副作用的命令。',
-    '- 严禁越俎代庖：规划阶段只写精简架构提纲、文件分工、关键契约与验证命令，严禁在思考槽预先默写实现代码；若目标是大型单文件（如单文件 HTML 网页/长脚本），在计划中明确拆分 3–5 个小模块文件分别编写后再拼接打包——把编码与验证留给执行模型，定好方案后尽快调用 orchestrator_exit_plan 交接。',
+    '- 严禁越俎代庖：规划阶段应在 1–2 步内快速收敛并输出精炼计划（约 1500–2500 字以内：架构提纲、模块拆分、关键坐标/接口契约、验证标准与 `Re-plan if:`），严禁写百科全书式超长规格书或在思考槽预先推演每处实现细节/默写代码；若目标是大型单文件（如单文件 HTML 网页/长脚本），在计划中明确拆分 3–5 个小模块文件分别编写后再拼接打包——把编码与验证留给执行模型，定好方案后尽快调用 orchestrator_exit_plan 交接。',
     '- 规划深度与请求匹配：简单、已定论的追问不用再调研，直接答复或直接出计划；当用户未明确篇幅/详略（例如要速背模板还是全量笔记）时，先按精炼实用口径规划或简短向用户确认，避免未确认就启动超长全量提取；只有存在未定论的决策时才做有针对性的只读调查；会破坏现有接口时先查调用方与契约。',
     '- 纯问答、解释、无需改动的审查、或已完成且已验证的事项：直接回答用户，不要交接。',
     '- 需要改文件、构建、测试或跑有副作用的脚本时，按任务轻重分流调用 orchestrator_exit_plan：',
@@ -778,15 +831,18 @@ export function protocolSectionText() {
     '- 禁止思考槽默写全量代码与单步巨型落盘：思考槽只做要点决策，绝不把上千行代码先默写一遍再写文件；单次 write 控制在精简模块体量（约 150–300 行）并尽早落盘；交付大型单文件（如单文件 HTML 互动网页）时，务必在临时目录拆成样式、画布/渲染、交互逻辑等小文件分步写入，最后用脚本组装成目标单文件，避免单步触顶截断。',
     '- 充分利用并行工具调用与原生 CUA 分工：单轮并行合并独立的 read / read_image / grep 与无依赖编辑以压缩等待耗时，严禁把多张截图拆成多轮串行逐张 read_image；操作 Windows 桌面应用走原生 cua_run_code（操作前先取新截图并确认窗口聚焦），操作网页/本地前端走内置侧边栏浏览器。',
     '- 禁止读第三方库源码：严禁钻入 `node_modules/` 通读第三方库源码，遇到库版本差异仅按真实构建或运行报错精准排查。',
-    '- 代码根因优先与批量轮次返工：遇到界面/渲染/逻辑缺陷（如穿模、浮空、错位或测试失败）时，优先回到坐标、结构、样式或逻辑代码层做一次性根因修复；若需视觉/截图验收，务必按轮次集中返工——先一次并行读完本轮全部关键视角截图 → 汇总列清所有缺陷 → 一次性批量修改完后再统一打包重截，严禁“改几行就重启一次浏览器截全套图”的碎片化试错。',
+    '- 代码根因优先与批量轮次返工：遇到界面/渲染/逻辑缺陷（如穿模、浮空、错位或测试失败）时，优先回到坐标、结构、样式或逻辑代码层做一次性根因修复；视觉/前端/3D 精修务必按轮次集中返工（最多控制在 2 轮批量返工内完成：同轮并行 read_image 关键视角截图 → 汇总全部缺陷 → 一次性批量修完所有文件 → 统一打包重截一次），严禁同一文件反复微调十几次，或每改几行就重启一次浏览器截全套图。',
+    '- 禁止自欺欺人式测试断言：严禁仅读取内存状态快照或数学变量就宣称交互/动画/渲染通过；涉及视觉、交互或 3D 场景时，必须校验真实渲染对象/DOM 属性或「空闲态 vs 触发态」的像素/位姿差异（确认物体确实移动、灯光确实点亮、地形与物体无穿模、帧循环未被后续赋值覆盖）。',
     '- 若系统要求最终验收或启用了验证门禁，请务必在交差前真实运行测试/构建命令并保留输出证据；未开启最终验收时，验证通过即可直接向用户给出最终答复。',
     '- 若执行过程中把工作区改坏且需要无损恢复到交接前状态，可调用 orchestrator_rollback_checkpoint(confirm: true) 一键回滚至自动安全快照。',
     '- 遇到 `Re-plan if:` 列出的情形、验证连续失败、接口或环境与计划假设不符、需要计划外的设计决策时，调用 orchestrator_plan_review，reason 写清阻碍，report 写已完成的事项与证据。',
     '',
     '### 独立对抗审查阶段（review）',
     '- 只读对抗审查：严禁修改文件或运行有副作用的命令；允许运行只读测试/类型/语法核验命令（如 `node --test`、`pytest`、`tsc --noEmit`）独立复核结果。',
-    '- 必须亲自读取相关文件、检查 diff 与测试/构建实际输出，核验边界条件、潜在回归与未被证实的断言；若涉及 UI/前端/3D 预览截图，必须先用肉眼常识检查画面合理性与视觉观感（有无物体悬空、穿模、错位、畸形或风格严重跑偏），不能只对断言打勾就放行。',
-    '- 严格区分阻塞缺陷与非阻塞瑕疵：仅在发现真实代码缺陷、视觉穿帮/错位、契约/需求违背、回归风险或验证缺失时才调用 orchestrator_review_verdict(verdict: "revise") 打回返工（复杂 3D/视觉/疑难缺陷可加 tier: "strong" 交由强脑返工）；若核心已达标，严禁调用 orchestrator_review_verdict，直接给用户简洁明了的最终答复即可（除非确实影响用户使用，不要把内部核验流水账和吹毛求疵的小备注堆给用户）。',
+    '- 必须独立核验代码连线与关键截图，严禁只信 QA JSON 报告放行：',
+    '  1. 抽查核心渲染/状态更新链路（例如动画状态是否真正写入场景/DOM 对象、是否被帧循环后续代码覆写、正负方向是否写反）。',
+    '  2. 涉及 UI/前端/3D 截图时，仅挑选 **4–6 张最关键截图**并行 read_image（避免一次读十几张图撑爆图片预算），务必做「空闲态 vs 触发态」像素对照（核实活动部件确实位移、指示灯确实点亮），并逐项检查物体悬空、穿模、错位或 Z-fighting。',
+    '- 严格区分阻塞缺陷与非阻塞瑕疵：只要发现真实功能失效（如状态不动/灯光不亮）、视觉穿帮/穿模/错位、契约违背或验证缺失，必须调用 orchestrator_review_verdict(verdict: "revise", findings) 打回返工（复杂 3D/视觉/疑难缺陷可加 tier: "strong" 交由强脑返工），严禁因测试条数“全过”就睁一只眼闭一只眼放行；若核心确实达标，严禁调用 orchestrator_review_verdict，直接给用户简洁明了的最终答复即可（不要把内部核验流水账和吹毛求疵的小备注堆给用户）。',
     '- 若全部核心验收通过：直接向用户输出简洁自然的最终交付答复（不要写成冗长的 QA 审计报告，直接告诉用户做好的结果、文件位置和怎么用），无需调用工具。',
     '- 若发现原计划技术路线选错或存在架构/方案缺陷导致成品极差：调用 orchestrator_review_verdict（verdict: "escalate"），升级回规划模型推翻重规划。',
   ].join('\n')
@@ -818,7 +874,7 @@ export function phaseContextText(wf, planner, executor, options = {}) {
     const findings = clip(wf.reviewFindings, MAX_REPORT_CHARS)
     const strongNudgeAt = Math.max(STRONG_EXEC_NUDGE_STEPS, limits.maxExecSteps + 15)
     const strongNudge = isStrong && (wf.execSteps ?? 0) >= strongNudgeAt
-      ? `\n[强脑收敛提醒] 本轮强脑执行已超过 ${strongNudgeAt} 步。请检查当前成品：若核心功能与明显视觉硬伤（穿模/浮空/错位/报错）均已达标，请立即停止像素级无止境微调，完成最终核验并交付（如需验收则交审）；若仍有真实硬伤，请先汇总全部剩余问题，单次批量修完后统一复验。`
+      ? `\n[强脑收敛提醒] 本轮强脑执行已超过 ${strongNudgeAt} 步。请立刻停止对同一文件的反复微调（视觉精修最多 2 轮批量返工）：若核心功能与明显视觉硬伤（穿模/浮空/错位/报错）均已达标，立即完成最终核验并交付（如需验收则交审）；若仍有真实硬伤，先汇总全部剩余问题，单次批量修完后统一复验。`
       : ''
     return [
       instruction,
@@ -839,7 +895,7 @@ export function phaseContextText(wf, planner, executor, options = {}) {
     const lines = [
       `[Orchestrator · Adversarial Review Mode] 你是独立对抗审查模型 ${activeReviewer}（第 ${round}/${limits.maxReviewRounds} 轮）。本阶段严格只读，你的职责是找茬与核验（可运行只读测试/检查命令），而不是替执行模型干活。`,
       reason === '' ? '' : `交审说明：${reason}`,
-      '核验过程中调用工具时直接静默调用（多张截图须同轮并行 read_image），严禁在调工具步骤输出“我现在处于只读审核阶段”“我先核实一下”等过程旁白；先只读核对改动文件与测试/编译证据（如含界面/3D 截图，请先核查有无悬空、穿模、错位或风格跑偏）：仅因真实缺陷、视觉穿帮、契约违背或验证缺失而调用 orchestrator_review_verdict(verdict: "revise", findings)（复杂视觉/结构缺陷可附加 tier: "strong" 交由强脑返工）；若核心已达标，严禁调用 orchestrator_review_verdict，仅在最终无需再调工具的那一步直接向用户输出简洁自然的交付答复（不要堆内部核验流水账）；发现设计/路线性错误则调用 orchestrator_review_verdict(verdict: "escalate", findings)。',
+      '核验过程中调用工具时直接静默调用（精选 4–6 张最关键截图并行 read_image，避免读图过多触顶；严禁在调工具步骤输出“我现在处于只读审核阶段”“我先核实一下”等过程旁白）；严禁仅凭 QA JSON 报告放行——必须抽查核心状态→渲染连线并对照「空闲态 vs 触发态」截图像素（确认活动部件真动了、灯真亮了、无地形/物体穿模或遮挡）；只要发现真实功能失效、视觉穿帮或契约违背，必须调用 orchestrator_review_verdict(verdict: "revise", findings) 打回（复杂视觉/结构缺陷可附加 tier: "strong"）；若核心确实达标，严禁调用 orchestrator_review_verdict，仅在最终无需再调工具的那一步直接向用户输出简洁自然的交付答复（不要堆内部核验流水账）；发现设计/路线性错误则调用 orchestrator_review_verdict(verdict: "escalate", findings)。',
     ].filter(Boolean)
     if (plan !== '') lines.push(`\n### 原计划\n${plan}`)
     if (report !== '') lines.push(`\n### 执行模型汇报\n${report}`)
@@ -861,6 +917,8 @@ export function phaseContextText(wf, planner, executor, options = {}) {
     lines.push(`[plan review] 执行模型请求规划复核${reason === '' ? '' : `：${reason}`}`)
   } else if (trigger === 'scheduled-review') {
     lines.push(`[plan review] 执行阶段已连续运行 ${limits.maxExecSteps} 步，系统自动交回规划复核进度。`)
+  } else if (trigger === 'strong-step-cap') {
+    lines.push(`[plan review] 强脑执行已连续运行 ${strongHardCapOf(limits)} 步，系统触发防退化熔断并切回只读复盘。禁止继续碎片化微调！请立刻评估：(1) 若核心功能与关键验证已达标，用极简计划进入收尾并提交独立审查；(2) 若仍有真实阻断缺陷，仅列出最多 3 条根因修复清单后再交接执行，并在 15 步内批量修完交审。`)
   } else if (trigger === 'repeated-errors') {
     lines.push(`[plan review] 执行阶段已连续 ${limits.maxConsecutiveErrorSteps} 步全部工具调用失败，系统自动交回规划诊断原因并修正计划。`)
   } else if (trigger === 'review-escalate') {

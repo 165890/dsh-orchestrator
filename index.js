@@ -630,11 +630,34 @@ export function apply(ctx, config) {
     }
     return source.provider === target.provider && source.model === target.model
   }
-  const adaptMessagesForRoute = (messages, target) => {
+  const adaptMessagesForRoute = (messages, target, options = {}) => {
     if (!Array.isArray(messages) || target === null || typeof target !== 'object') return messages
+    const isReview = options?.phase === 'review'
+    let reviewBoundaryIdx = -1
+    if (isReview) {
+      for (let i = messages.length - 1; i >= 0; i -= 1) {
+        const msg = messages[i]
+        if (msg?.role === 'assistant' && Array.isArray(msg.content)
+          && msg.content.some(b => b?.type === 'tool-call' && b?.name === 'orchestrator_plan_review')) {
+          reviewBoundaryIdx = i
+          break
+        }
+      }
+    }
     let changed = false
-    const next = messages.map((message) => {
-      if (message === null || typeof message !== 'object' || message.role !== 'assistant') return message
+    const next = messages.map((message, idx) => {
+      if (message === null || typeof message !== 'object') return message
+      if (isReview && idx < reviewBoundaryIdx && message.role === 'tool' && Array.isArray(message.content)
+        && message.content.some(b => b !== null && typeof b === 'object' && b.type === 'image')) {
+        changed = true
+        return {
+          ...message,
+          content: message.content.map(b => (b !== null && typeof b === 'object' && b.type === 'image'
+            ? { type: 'text', text: '[执行阶段历史截图已省略，请在审查阶段按需 read_image 最终成品关键截图]' }
+            : b)),
+        }
+      }
+      if (message.role !== 'assistant') return message
       const source = message.source
       if (isSameModelMessage(message, target)) {
         if (source !== null && typeof source === 'object'
@@ -730,7 +753,7 @@ export function apply(ctx, config) {
         const cand = candidates[idx]
         const forwarded = { ...options, provider: cand.provider, model: cand.model }
         if (!child && options.purpose === undefined) {
-          forwarded.messages = adaptMessagesForRoute(options.messages, cand)
+          forwarded.messages = adaptMessagesForRoute(options.messages, cand, { phase })
         }
         if (typeof session?.id === 'string' && session.id !== '') forwarded.sessionId = session.id
         if (cand.reasoningEffort === undefined) delete forwarded.reasoningEffort
@@ -947,7 +970,7 @@ export function apply(ctx, config) {
     if (projections?.register === undefined) return
     workflowReady = projections.register({
       key: 'orchestratorWorkflow',
-      stateVersion: 13,
+      stateVersion: 14,
       stateSchema: {
         parse(value) {
           if (value === null || typeof value !== 'object' || typeof value.phase !== 'string') {
@@ -1106,6 +1129,8 @@ export function apply(ctx, config) {
     'document_render', 'office_render', 'load_workspace_dependencies',
     'job_list', 'job_output', 'terminal_list', 'terminal_read', 'user_terminal_list', 'user_terminal_read',
     'get_goal', 'team_task_list', 'team_task_get', 'schedule_list', 'schedule_view',
+    'mnemon_status', 'mnemon_recall', 'mnemon_related', 'mnemon_document_search', 'mnemon_memory_bodies',
+    'scholar_citations', 'scholar_fulltext', 'video_search', 'weather', 'mcp__context7__load_tools',
     'cua_get_api_reference',
     'orchestrator_exit_plan', 'orchestrator_review_verdict',
     'run_code',
@@ -1131,6 +1156,7 @@ export function apply(ctx, config) {
   const READ_ONLY_PLUGIN_ACTION_RE = /^(?:list_|get_|info$|status$|inspect$|search$)/i
   const guardAllows = (exec, phase) => {
     if (planningReadOnly.has(exec.name)) return true
+    if (phase === 'plan' && (exec.name === 'create_goal' || exec.name === 'update_goal')) return true
     if (exec.name === 'working_directory') return parseToolArgs(exec.arguments)?.cd === undefined
     if (exec.name === 'plugin_manager') {
       const action = parseToolArgs(exec.arguments)?.action

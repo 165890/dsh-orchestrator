@@ -178,6 +178,7 @@ window.__ModuleLoader__.load({
         traceActReviewLimit: '达审查上限',
         traceActHandback: '交回规划',
         traceActScheduled: '步数达限复核',
+        traceActStrongCap: '强脑步数熔断',
         traceActRepeatedErr: '连错退回',
         traceActUserMsg: '用户插话',
         traceActCompleted: '本轮完成',
@@ -340,6 +341,7 @@ window.__ModuleLoader__.load({
         traceActReviewLimit: 'Review cap',
         traceActHandback: 'Handback',
         traceActScheduled: 'Step check',
+        traceActStrongCap: 'Strong cap review',
         traceActRepeatedErr: 'Error cap',
         traceActUserMsg: 'User steer',
         traceActCompleted: 'Done',
@@ -1055,6 +1057,7 @@ window.__ModuleLoader__.load({
         case 'review-limit': return T.traceActReviewLimit
         case 'executor-handback': return T.traceActHandback
         case 'scheduled-review': return T.traceActScheduled
+        case 'strong-step-cap': return T.traceActStrongCap
         case 'repeated-errors': return T.traceActRepeatedErr
         case 'user-message': return T.traceActUserMsg
         case 'completed': return T.traceActCompleted
