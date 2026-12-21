@@ -6,3 +6,4 @@ Thumbs.db
 *.tmp
 .tmp-*
 relay-worker/wrangler.local.toml
+relay-worker/.wrangler/

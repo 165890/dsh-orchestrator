@@ -1,8 +1,22 @@
-# dsh-tribrain
+# dsh-tribrain (v3.0)
 
-> 面向 DeepSeek Harness (DSH) 的第三方开源三脑编排插件：**只读规划（Plan） → 执行实施（Execute） → 可选独立对抗审查（Review）**，支持每角色自动降级备用链、可调护栏预设、交付前验证门禁、自动 Git 安全快照与输入框实时模型状态指示器。
+> 面向 DeepSeek Harness (DSH) 的第三方开源多脑编排引擎：**默认提供极速纯净的 Antigravity-Native 双脑接力（只读 Plan ↔ 快速 Execute）**，并按需解锁独立审查（Review）、验证门禁、死循环免疫盾、智能冷却健康路由、项目级配置、方案槽与 Git 快照回滚。
 
-Multi-brain orchestration plugin for DeepSeek Harness: **Read-only Plan → Execute → optional Adversarial Review**, with per-role automatic fallback chains, guardrail presets, delivery verification gate, auto Git checkpoints, and a live composer status pill.
+Fast, clean multi-brain orchestration for DeepSeek Harness: **Antigravity-native read-only Plan ↔ fast Execute by default**, with optional independent Review, verification gate, doom-loop shield, smart cooldown routing, project overrides, profiles, and Git checkpoint rollback.
+
+---
+
+## 架构总览 / Architecture
+
+```mermaid
+flowchart LR
+  U[User Task] --> P[Planner Model<br/>Read-only Plan]
+  P -->|plan only · direct| E[Executor Model<br/>Fast Execute]
+  E -->|2 consecutive errors / blocker<br/>/ 20-step check| P
+  E -->|Done & Verified| OUT[Direct Reply]
+  E -. Optional Strict Mode .-> R[Reviewer Model<br/>Read-only Audit]
+  R -->|revise / escalate| E
+```
 
 ---
 
@@ -22,37 +36,38 @@ dsh-tribrain
 https://github.com/165890/dsh-orchestrator
 ```
 
-安装完成后进入 **设置 → Orchestrator** 配置规划模型、执行模型与可选独立审查模型，然后在会话输入框选择 **Orchestrator** 即可使用。
+安装完成后进入 **设置 → Orchestrator** 按顶部 3 步引导完成配置，然后在会话输入框选择 **Orchestrator** 即可使用。
 
 ---
 
-## 核心特性 / Features
+## 核心特性 / Features (v3.0)
 
-| 能力 | 说明 |
+| 维度 | 能力说明 |
 | --- | --- |
-| **三脑协同状态机** | `plan`（只读规划）→ `execute`（编码/测试）→ `review`（可选独立只读对抗审查），支持 `revise` 打回返工与 `escalate` 升级重规划。 |
-| **自动降级备用链 (Fallback)** | 每个角色最多配置 5 个备用模型（支持独立思考强度），主模型在尚未输出内容前报错或限流时自动切换。 |
-| **护栏预设与验证门禁** | 提供 `日常敏捷` / `均衡默认` / `严格验收` / `长程无人值守` 预设；开启 Verification Gate 后，修改文件必须通过测试/检查才允许收尾。 |
-| **自动 Git 安全快照** | 每次从规划交接至执行前自动通过 `git stash create` 创建无侵入快照，支持 `orchestrator_rollback_checkpoint` 一键还原。 |
-| **实时工作指示器与接力轨迹** | 运行时在输入框右侧工具栏实时显示当前工作的阶段与模型（带动画），并在模型菜单下方展示本会话接力轨迹。 |
-| **双档执行与自动升档** | 支持 `tier: "fast" \| "strong"` 按任务难度动态路由（常规编码走快脑、高难视觉/架构由强脑接管，快脑连卡自动升档），独立审查打回同样支持指定强脑返工。 |
-| **原生思维链与容错保护** | 按消息精准保留同模型原生 `reasoning` / `replayState` 缓存回放、跨模型自动安全隔离；内置 65K 输出触顶截断保护、失效提供商防死锁保存与备用链元数据兜底。 |
-| **轻重任务自适应分流** | 规划支持 `review: "auto" \| "skip" \| "require"`，单文件小修与纯文档改写自动免门禁/免审直出（严格预设除外）；内置防单步思考触顶拆块规则、并行看图批量返工、强脑软收敛提醒与工具步静默无旁白。 |
-| **脱敏诊断与反馈上报** | 设置页内置「反馈与体验改进」：支持一键生成/复制脱敏诊断报告、预填 GitHub Issue 或免登录直传反馈，并提供默认关闭的可选匿名回合指标上报。 |
+| **Antigravity 双脑默认模式** | 默认 **严格只读规划（Plan）↔ 快速执行（Execute）→ 直接交付**：`orchestrator_exit_plan` 仅暴露 `{ plan }` 参数、默认关闭强脑接管与历史改写（100% Append-Only 稳保 KV 缓存），连错 **2 步**立即交回 `[plan review]`，**20 步**定时巡检。 |
+| **可选三脑严格验收** | 切换「严格三脑验收」或手动开启最终把关时，启用宿主真 Diff 事实包（支持嵌套 Git 子仓库）与洁净审查透镜，核验核心功能与明显视觉缺陷。 |
+| **死循环与慢速 QA 免疫盾** | 确定性检测重复工具调用（Action Loop）、慢速全量验证循环（Slow Verify Loop）与单文件高频震荡（File Thrash）；移除易误报的只读空转拦截，首次预警、再次熔断切回规划。 |
+| **智能冷却健康路由 (Smart Cooldown Router)** | 区分 `429` 限流（90s 冷却）、上游瞬断（60s 冷却）、上下文超限（动态挑选更大窗口候选）与客户端参数错误（不盲目切备用）；支持健康灯展示与一键清除冷却。 |
+| **宿主真 Diff 事实包与洁净审查透镜** | 交审时 Host 自动采集 `git status`、`git diff --stat`、源码 Diff 摘录与最后一次真实测试状态；开启「洁净审查透镜」（`严格验收` 默认开启）可折叠执行期杂乱过程，消除回音室橡皮图章放行。 |
+| **项目级配置 `.dsh/orchestrator.json`** | 按工作区隔离覆盖 `preset`、验证门禁命令、审批策略与 `extraRules` 项目约定（带 `mtime` 缓存，且无法覆盖全局遥测接口），支持一键生成项目模板。 |
+| **方案槽 (Profiles) 与四段 Tab UI** | 最多保存 6 套完整三脑方案，支持在输入框模型菜单内秒切；设置页升级为「模型与方案 / 护栏与项目 / 性能与回滚 / 反馈与诊断」清爽四段式布局。 |
+| **性能归因、持久化历史与快照回滚** | 按角色统计耗时、TTFT 与 KV Cache 命中率，持久化最近 30 条脱敏回合至 `~/.dsh/dsh-tribrain.history.json`；最多保留 5 个 Git 快照支持 Diff 预览与带自动备份的一键回滚。 |
+| **实时工作胶囊与中控浮层** | 输入框右侧实时显示阶段、模型与计时器；点击展开接力浮层可查看三脑流转条、步数预算进度条、死循环拦截提示，并可直接触发「批准并执行」或「切回规划复核」。 |
+| **脱敏诊断与反馈上报** | 支持中转连通性测试、完整配置导出与导入、预填 GitHub Issue 或直传反馈，以及默认关闭的匿名回合数值指标上报。 |
 
 ---
 
 ## 零冲突设计 / Compatibility & Coexistence
 
-- **不修改任何官方文件**：纯外部 Cordis 插件包，配置文件独立保存在 `~/.dsh/dsh-orchestrator.json`，DSH 官方更新不会覆盖或冲突。
-- **不抢占独占 UI 插槽**：不使用独占槽 `conversation.input.model.label`，实时状态仅挂载于多插件共存的 `conversation.input.right` 列表槽与 `conversation.input.model.options` 下拉槽，不会覆盖其他已安装插件的模型徽标。
-- **全面兼容 DSH `0.2.x` 与 `0.3.0+`**：同时适配 `tools.include` 作用域工具注册、`imageRequestTarget`（`maxImageBytes` / `imageTargetBytes`）、`dsh-session-store`、`sessionData` `stateSchema` 与 `remote.models` + Host 目录兜底。
+- **不修改任何官方文件**：纯外部 Cordis 插件包，配置文件独立保存在 `~/.dsh/dsh-orchestrator.json`（历史指标在 `~/.dsh/dsh-tribrain.history.json`），DSH 官方更新不会覆盖或冲突。
+- **不抢占独占 UI 插槽**：不使用独占槽 `conversation.input.model.label`，实时状态仅挂载于多插件共存的 `conversation.input.right` 列表槽与 `conversation.input.model.options` 下拉槽。
+- **全面兼容 DSH `0.2.x` 与 `0.3.0+`**：兼容 `tools.include`、`imageRequestTarget`、`dsh-session-store`、`sessionData` `stateSchema`，并可与 `dsh-safety-hooks` 零冲突协同运行。
 
 ---
 
 ## 卸载 / Uninstall
 
-在 **插件** 页卸载 `dsh-tribrain` 即可；如需清理配置，可手动删除 `~/.dsh/dsh-orchestrator.json`。
+在 **插件** 页卸载 `dsh-tribrain` 即可；如需清理配置与历史，可手动删除 `~/.dsh/dsh-orchestrator.json` 与 `~/.dsh/dsh-tribrain.history.json`。
 
 ---
 

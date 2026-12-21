@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Orchestrator",
-    "description": "Multi-brain orchestration across Read-only Plan, Execute, and optional Adversarial Review, with per-role automatic fallback chains, configurable guardrail presets, and a pre-delivery Verification Gate."
+    "description": "v3.0 multi-brain orchestration engine (Plan → Execute → Adversarial Review) with observation masking, doom-loop shield, smart cooldown routing, ground-truth diff review, clean review lens, project overrides, profiles, and visual checkpoint rollback."
   }
 }

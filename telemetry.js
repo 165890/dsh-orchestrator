@@ -9,9 +9,11 @@ export const GITHUB_ISSUES_NEW_URL = 'https://github.com/165890/dsh-orchestrator
 export function sanitizeText(text, maxLen = 200) {
   if (typeof text !== 'string') return ''
   const cleaned = text
+    .replace(/\\\\[^\s"'`<>|]+/g, '<path>')
     .replace(/[A-Za-z]:\\[^\s"'`<>|]+/g, '<path>')
     .replace(/\/(?:Users|home)\/[^\s"'`<>|]+/g, '<path>')
-    .replace(/(?:sk-|ghp_|gho_|pat_|Bearer\s+)[A-Za-z0-9._-]{8,}/gi, '<redacted>')
+    .replace(/eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{8,}/g, '<redacted>')
+    .replace(/(?:sk-|ghp_|gho_|github_pat_|pat_|npm_|AIza|xox[baprs]-|Bearer\s+)[A-Za-z0-9._-]{8,}/gi, '<redacted>')
     .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, '<email>')
     .trim()
   if (cleaned.length <= maxLen) return cleaned
@@ -52,6 +54,32 @@ export function extractTurnMetric(wf, turnEndEvent, counters = {}) {
   const durationMs = startedAt > 0 && evTime >= startedAt
     ? evTime - startedAt
     : (startedAt > 0 ? Math.max(0, Date.now() - startedAt) : 0)
+  let totalInput = 0
+  let totalCached = 0
+  let roleBreakdown
+  const rawRoles = counters?.roles
+  if (rawRoles && typeof rawRoles === 'object') {
+    roleBreakdown = {}
+    for (const key of ['planner', 'executor', 'strongExec', 'reviewer']) {
+      const r = rawRoles[key]
+      if (!r || !r.calls) continue
+      const inp = Number(r.inputTokens ?? 0)
+      const cached = Number(r.cachedInputTokens ?? 0)
+      totalInput += inp
+      totalCached += cached
+      roleBreakdown[key] = {
+        calls: Number(r.calls),
+        durationMs: Math.round(Number(r.durationMs ?? 0)),
+        ttftAvgMs: r.ttftCount > 0 ? Math.round(Number(r.ttftSumMs ?? 0) / r.ttftCount) : 0,
+        inputTokens: Math.round(inp),
+        cachedInputTokens: Math.round(cached),
+        outputTokens: Math.round(Number(r.outputTokens ?? 0)),
+        cacheHitRate: inp > 0 ? Math.min(100, Math.round((cached / inp) * 100)) : null,
+      }
+    }
+    if (Object.keys(roleBreakdown).length === 0) roleBreakdown = undefined
+  }
+  const cacheHitRate = totalInput > 0 ? Math.min(100, Math.round((totalCached / totalInput) * 100)) : null
   return {
     at: Date.now(),
     outcome,
@@ -68,6 +96,10 @@ export function extractTurnMetric(wf, turnEndEvent, counters = {}) {
     fallbackCount: Number(counters?.fallbackCount ?? 0),
     truncationHits: Number(counters?.truncationHits ?? 0),
     gateRetries: Number(counters?.gateRetries ?? 0),
+    doomLoopHits: Number(counters?.doomLoopHits ?? src?.doomLoopCount ?? 0),
+    maskedChars: Number(counters?.maskedChars ?? 0),
+    ...(cacheHitRate === null ? {} : { cacheHitRate }),
+    ...(roleBreakdown === undefined ? {} : { roleBreakdown }),
   }
 }
 
@@ -77,7 +109,7 @@ export function buildSanitizedDiagnostics({ pluginVersion, state, effectiveConte
   const turns = Array.isArray(recentTurns) ? recentTurns.slice(-5) : []
   return {
     generatedAt: new Date().toISOString(),
-    pluginVersion: String(pluginVersion ?? '2.2.0'),
+    pluginVersion: String(pluginVersion ?? '3.0.0'),
     nodeVersion: process.version,
     platform: process.platform,
     enabled: s.enabled === true,
@@ -115,6 +147,18 @@ export function buildSanitizedDiagnostics({ pluginVersion, state, effectiveConte
   }
 }
 
+function formatDurationHuman(ms) {
+  const num = Number(ms || 0)
+  if (!Number.isFinite(num) || num < 0) return '0s'
+  if (num < 60_000) return `${(num / 1000).toFixed(1)}s`
+  const totalSec = Math.round(num / 1000)
+  const hr = Math.floor(totalSec / 3600)
+  const min = Math.floor((totalSec % 3600) / 60)
+  const sec = totalSec % 60
+  if (hr > 0) return min > 0 ? `${hr}h${min}m` : `${hr}h`
+  return sec > 0 ? `${min}m${sec}s` : `${min}m`
+}
+
 export function formatDiagnosticsMarkdown(diag, options = {}) {
   const lines = []
   const msg = typeof options?.message === 'string' ? sanitizeText(options.message, 2000) : ''
@@ -144,12 +188,41 @@ export function formatDiagnosticsMarkdown(diag, options = {}) {
     lines.push(`- **最近降级**: \`${diag.lastFallback.role}\` \`${diag.lastFallback.from} -> ${diag.lastFallback.to}\` (${diag.lastFallback.reason})`)
   }
   if (Array.isArray(diag.recentTurns) && diag.recentTurns.length > 0) {
-    lines.push('', '### 最近回合数值指标（不含聊天内容与路径）', '| 结果 | 耗时(s) | 执行档 | 交接 | 审查轮 | 降级/截断/门禁 |', '| --- | ---: | --- | ---: | ---: | --- |')
+    lines.push('', '### 最近回合数值指标（不含聊天内容与路径）', '| 结果 | 耗时 | 步数(规/执/审) | 缓存命中 | 执行档 | 交接 | 审查轮 | 降级/截断/门禁/死循环 |', '| --- | ---: | --- | ---: | --- | ---: | ---: | --- |')
     for (const t of diag.recentTurns) {
-      lines.push(`| ${t.outcome}${t.errorCode ? ` (${t.errorCode})` : ''} | ${(Number(t.durationMs || 0) / 1000).toFixed(1)} | ${t.execTier} | ${t.handoffs} | ${t.reviewRounds} | ${t.fallbackCount}/${t.truncationHits}/${t.gateRetries} |`)
+      const stepsText = `${t.planSteps ?? 0}/${t.execSteps ?? 0}/${t.reviewSteps ?? 0}`
+      const cacheText = typeof t.cacheHitRate === 'number' ? `${t.cacheHitRate}%` : '-'
+      const alerts = `${t.fallbackCount ?? 0}/${t.truncationHits ?? 0}/${t.gateRetries ?? 0}/${t.doomLoopHits ?? 0}`
+      lines.push(`| ${t.outcome}${t.errorCode ? ` (${t.errorCode})` : ''} | ${formatDurationHuman(t.durationMs)} | ${stepsText} | ${cacheText} | ${t.execTier} | ${t.handoffs} | ${t.reviewRounds} | ${alerts} |`)
     }
   }
   lines.push('', '> 本诊断报告仅包含脱敏后的插件版本、模型配置与回合数值指标，不包含任何对话正文、源码或本地路径。')
+  return lines.join('\n')
+}
+
+export function formatHistoryBenchmarkMarkdown(turns = []) {
+  const list = Array.isArray(turns) ? turns : []
+  if (list.length === 0) return '暂无多脑回合记录。'
+  const totalDur = list.reduce((s, t) => s + Number(t.durationMs || 0), 0)
+  const cacheItems = list.filter(t => typeof t.cacheHitRate === 'number')
+  const avgCache = cacheItems.length > 0
+    ? Math.round(cacheItems.reduce((s, t) => s + t.cacheHitRate, 0) / cacheItems.length)
+    : null
+  const lines = [
+    '# dsh-tribrain 性能与健康对比报告（已脱敏）',
+    `- **统计回合**: ${list.length}`,
+    `- **平均耗时**: ${formatDurationHuman(totalDur / list.length)}`,
+    ...(avgCache === null ? [] : [`- **平均缓存命中率**: ${avgCache}%`]),
+    '',
+    '| 结果 | 耗时 | 步数(规/执/审) | 缓存命中 | 档位 | 交接 | 告警(降/截/门/环) |',
+    '| --- | ---: | --- | ---: | --- | ---: | --- |',
+  ]
+  for (const t of [...list].reverse()) {
+    const stepsText = `${t.planSteps ?? 0}/${t.execSteps ?? 0}/${t.reviewSteps ?? 0}`
+    const cacheText = typeof t.cacheHitRate === 'number' ? `${t.cacheHitRate}%` : '-'
+    const alerts = `${t.fallbackCount ?? 0}/${t.truncationHits ?? 0}/${t.gateRetries ?? 0}/${t.doomLoopHits ?? 0}`
+    lines.push(`| ${t.outcome}${t.errorCode ? ` (${t.errorCode})` : ''} | ${formatDurationHuman(t.durationMs)} | ${stepsText} | ${cacheText} | ${t.execTier} | ${t.handoffs ?? 0} | ${alerts} |`)
+  }
   return lines.join('\n')
 }
 
@@ -463,9 +536,183 @@ export async function postJson(targetUrl, payload, options = {}) {
       try {
         return await postJsonDirect(targetUrl, bodyStr, Math.min(timeoutMs, 6000))
       } catch (directErr) {
+        const proxyMsg = String(proxyErr?.message ?? proxyErr)
+        const directMsg = String(directErr?.message ?? directErr)
+        if (/abort|timeout/i.test(directMsg) && !/abort|timeout/i.test(proxyMsg)) {
+          throw new Error(`proxy: ${proxyMsg}; direct: ${directMsg}`)
+        }
         throw directErr ?? proxyErr
       }
     }
   }
   return postJsonDirect(targetUrl, bodyStr, timeoutMs)
+}
+
+function optionsViaProxy(targetUrl, proxyUrl, timeoutMs) {
+  const target = new URL(targetUrl)
+  const proxy = new URL(proxyUrl)
+  const targetPort = target.port ? Number(target.port) : (target.protocol === 'https:' ? 443 : 80)
+  const proxyPort = proxy.port ? Number(proxy.port) : (proxy.protocol === 'https:' ? 443 : 80)
+  const proxyAuth = (proxy.username || proxy.password)
+    ? `Basic ${Buffer.from(`${decodeURIComponent(proxy.username)}:${decodeURIComponent(proxy.password)}`).toString('base64')}`
+    : ''
+
+  return new Promise((resolve, reject) => {
+    let settled = false
+    let activeReq = null
+    let activeSocket = null
+    const timer = setTimeout(() => {
+      finishError(new Error('timeout'))
+    }, timeoutMs)
+
+    const cleanup = () => {
+      clearTimeout(timer)
+    }
+    const finishOk = (val) => {
+      if (settled) return
+      settled = true
+      cleanup()
+      resolve(val)
+    }
+    const finishError = (err) => {
+      if (settled) return
+      settled = true
+      cleanup()
+      try { activeReq?.destroy() } catch {}
+      try { activeSocket?.destroy() } catch {}
+      reject(err)
+    }
+
+    if (target.protocol === 'http:') {
+      const req = http.request({
+        host: proxy.hostname,
+        port: proxyPort,
+        method: 'OPTIONS',
+        path: targetUrl,
+        headers: {
+          host: target.host,
+          ...(proxyAuth ? { 'proxy-authorization': proxyAuth } : {}),
+        },
+      }, (res) => {
+        res.resume()
+        res.on('end', () => finishOk(res.statusCode ?? 0))
+        res.on('error', finishError)
+      })
+      activeReq = req
+      req.on('error', finishError)
+      req.end()
+      return
+    }
+
+    const connectReq = http.request({
+      host: proxy.hostname,
+      port: proxyPort,
+      method: 'CONNECT',
+      path: `${target.hostname}:${targetPort}`,
+      headers: {
+        host: `${target.hostname}:${targetPort}`,
+        ...(proxyAuth ? { 'proxy-authorization': proxyAuth } : {}),
+      },
+    })
+    activeReq = connectReq
+    connectReq.on('error', finishError)
+    connectReq.on('connect', (res, socket) => {
+      activeSocket = socket
+      socket.on('error', finishError)
+      if (res.statusCode !== 200) {
+        finishError(new Error(`Proxy CONNECT HTTP ${res.statusCode}`))
+        return
+      }
+      const tlsSocket = tls.connect({ socket, servername: target.hostname })
+      activeSocket = tlsSocket
+      tlsSocket.on('error', finishError)
+      const hreq = https.request({
+        hostname: target.hostname,
+        port: targetPort,
+        path: `${target.pathname}${target.search}`,
+        method: 'OPTIONS',
+        headers: { connection: 'close' },
+        createConnection: () => tlsSocket,
+      }, (hres) => {
+        hres.resume()
+        hres.on('end', () => finishOk(hres.statusCode ?? 0))
+        hres.on('error', finishError)
+      })
+      activeReq = hreq
+      hreq.on('error', finishError)
+      hreq.end()
+    })
+    connectReq.end()
+  })
+}
+
+export async function probeRelay(baseUrl, options = {}) {
+  const startedAt = Date.now()
+  const cleanBase = String(baseUrl ?? '').trim().replace(/\/+$/, '')
+  if (!/^https?:\/\/.+$/i.test(cleanBase)) {
+    return { ok: false, status: 0, latencyMs: 0, viaProxy: false, detail: 'invalid endpoint URL' }
+  }
+  const targetUrl = `${cleanBase}/feedback`
+  const timeoutMs = Number(options.timeoutMs ?? 8000)
+  const proxyUrl = options.proxyUrl !== undefined ? options.proxyUrl : await detectSystemProxy(targetUrl)
+
+  if (proxyUrl !== '') {
+    try {
+      const status = await optionsViaProxy(targetUrl, proxyUrl, timeoutMs)
+      return {
+        ok: status >= 200 && status < 400,
+        status,
+        latencyMs: Date.now() - startedAt,
+        viaProxy: true,
+        detail: status >= 200 && status < 400 ? 'ok' : `HTTP ${status}`,
+      }
+    } catch (proxyErr) {
+      try {
+        const res = await fetch(targetUrl, {
+          method: 'OPTIONS',
+          signal: AbortSignal.timeout(Math.min(timeoutMs, 5000)),
+        })
+        const status = res.status
+        return {
+          ok: status >= 200 && status < 400,
+          status,
+          latencyMs: Date.now() - startedAt,
+          viaProxy: false,
+          detail: status >= 200 && status < 400 ? 'ok' : `HTTP ${status}`,
+        }
+      } catch (directErr) {
+        const msg = `${proxyErr?.message ?? proxyErr}; direct: ${directErr?.message ?? directErr}`
+        return {
+          ok: false,
+          status: 0,
+          latencyMs: Date.now() - startedAt,
+          viaProxy: true,
+          detail: sanitizeText(msg, 120),
+        }
+      }
+    }
+  }
+
+  try {
+    const res = await fetch(targetUrl, {
+      method: 'OPTIONS',
+      signal: AbortSignal.timeout(timeoutMs),
+    })
+    const status = res.status
+    return {
+      ok: status >= 200 && status < 400,
+      status,
+      latencyMs: Date.now() - startedAt,
+      viaProxy: false,
+      detail: status >= 200 && status < 400 ? 'ok' : `HTTP ${status}`,
+    }
+  } catch (err) {
+    return {
+      ok: false,
+      status: 0,
+      latencyMs: Date.now() - startedAt,
+      viaProxy: false,
+      detail: sanitizeText(String(err?.message ?? err), 120),
+    }
+  }
 }
